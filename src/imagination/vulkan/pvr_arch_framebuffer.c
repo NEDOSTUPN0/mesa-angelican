@@ -35,24 +35,28 @@ VkResult PVR_PER_ARCH(ppp_state_create)(struct pvr_device *device,
 {
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   /* XCLIPSE: on the simple parameter format v1 cores (GE8300, GE8320) the clip block is one
+    * 16x16 tile, not 32 pixels. With 32 the GE8320 rendered only ceil(tiles / 2) tiles in each
+    * direction. The SIPF v2 cores Mesa supports have 16x16 tiles too and use 32. */
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const uint32_t clip_block_size =
+      PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+            PVR_GET_FEATURE_VALUE(dev_info, simple_parameter_format_version, 0) == 1
+         ? 16U
+         : ROGUE_TA_STATE_TERMINATE0_CLIP_RIGHT_BLOCK_SIZE_IN_PIXELS;
    uint32_t ppp_state[3];
    VkResult result;
+
+   STATIC_ASSERT(ROGUE_TA_STATE_TERMINATE0_CLIP_RIGHT_BLOCK_SIZE_IN_PIXELS ==
+                 ROGUE_TA_STATE_TERMINATE0_CLIP_BOTTOM_BLOCK_SIZE_IN_PIXELS);
 
    pvr_csb_pack (&ppp_state[0], TA_STATE_HEADER, header) {
       header.pres_terminate = true;
    }
 
    pvr_csb_pack (&ppp_state[1], TA_STATE_TERMINATE0, term0) {
-      term0.clip_right =
-         DIV_ROUND_UP(
-            width,
-            ROGUE_TA_STATE_TERMINATE0_CLIP_RIGHT_BLOCK_SIZE_IN_PIXELS) -
-         1;
-      term0.clip_bottom =
-         DIV_ROUND_UP(
-            height,
-            ROGUE_TA_STATE_TERMINATE0_CLIP_BOTTOM_BLOCK_SIZE_IN_PIXELS) -
-         1;
+      term0.clip_right = DIV_ROUND_UP(width, clip_block_size) - 1;
+      term0.clip_bottom = DIV_ROUND_UP(height, clip_block_size) - 1;
    }
 
    pvr_csb_pack (&ppp_state[2], TA_STATE_TERMINATE1, term1) {

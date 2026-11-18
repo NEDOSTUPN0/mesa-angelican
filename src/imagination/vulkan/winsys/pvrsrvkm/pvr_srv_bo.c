@@ -27,6 +27,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <xf86drm.h>
 
 #include "pvr_macros.h"
@@ -39,6 +40,7 @@
 #include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/u_math.h"
+#include "util/os_file.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
 
@@ -113,6 +115,9 @@ static void buffer_release(struct pvr_srv_winsys_bo *srv_bo)
 
    if (srv_bo->is_display_buffer)
       pvr_winsys_helper_display_buffer_destroy(ws, srv_bo->handle);
+
+   if (srv_bo->has_dmabuf_fd)
+      close(srv_bo->dmabuf_fd);
 
    vk_free(ws->alloc, srv_bo);
 }
@@ -260,6 +265,9 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
    srv_bo->base.is_imported = true;
    srv_bo->flags = srv_flags;
 
+   srv_bo->dmabuf_fd = os_dupfd_cloexec(fd);
+   srv_bo->has_dmabuf_fd = srv_bo->dmabuf_fd >= 0;
+
    p_atomic_set(&srv_bo->ref_count, 1);
 
    *bo_out = &srv_bo->base;
@@ -285,6 +293,13 @@ VkResult pvr_srv_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
    struct pvr_srv_winsys_bo *srv_bo = to_pvr_srv_winsys_bo(bo);
    struct pvr_winsys *ws = bo->ws;
    int ret;
+
+   if (srv_bo->has_dmabuf_fd) {
+      *fd_out = os_dupfd_cloexec(srv_bo->dmabuf_fd);
+      if (*fd_out < 0)
+         return vk_error(NULL, VK_ERROR_TOO_MANY_OBJECTS);
+      return VK_SUCCESS;
+   }
 
    if (!srv_bo->is_display_buffer)
       return pvr_srv_physmem_export_dmabuf(ws->render_fd, srv_bo->pmr, fd_out);
@@ -430,6 +445,32 @@ VkResult pvr_srv_winsys_heap_alloc(struct pvr_winsys_heap *heap,
    struct pvr_srv_winsys_vma *srv_vma;
    VkResult result;
 
+   {
+      const uint64_t align = MAX2(alignment, heap->page_size);
+      const uint64_t aligned_size = ALIGN_POT(size, align);
+
+      srv_vma = NULL;
+      pthread_mutex_lock(&srv_ws->vma_cache_lock);
+      for (uint32_t i = srv_ws->vma_cache_count; i-- > 0;) {
+         struct pvr_srv_winsys_vma *c = srv_ws->vma_cache[i];
+
+         if (c->base.heap == heap && c->base.size == aligned_size &&
+             (c->base.dev_addr.addr & (align - 1)) == 0) {
+            srv_ws->vma_cache[i] =
+               srv_ws->vma_cache[--srv_ws->vma_cache_count];
+            srv_ws->vma_cache_bytes -= c->base.size;
+            srv_vma = c;
+            break;
+         }
+      }
+      pthread_mutex_unlock(&srv_ws->vma_cache_lock);
+
+      if (srv_vma) {
+         *vma_out = &srv_vma->base;
+         return VK_SUCCESS;
+      }
+   }
+
    srv_vma = vk_alloc(srv_ws->base.alloc,
                       sizeof(*srv_vma),
                       8,
@@ -466,7 +507,57 @@ err_out:
    return result;
 }
 
+static void pvr_srv_winsys_vma_release(struct pvr_winsys_vma *vma);
+
+void pvr_srv_winsys_vma_cache_flush(struct pvr_srv_winsys *srv_ws)
+{
+   for (uint32_t i = 0; i < srv_ws->vma_cache_count; i++)
+      pvr_srv_winsys_vma_release(&srv_ws->vma_cache[i]->base);
+
+   srv_ws->vma_cache_count = 0;
+   srv_ws->vma_cache_bytes = 0;
+}
+
 void pvr_srv_winsys_heap_free(struct pvr_winsys_vma *vma)
+{
+   struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(vma->heap->ws);
+   struct pvr_srv_winsys_vma *srv_vma = to_pvr_srv_winsys_vma(vma);
+
+   assert(!vma->bo);
+
+   if (vma->dev_addr.addr >=
+          (vma->heap->base_addr.addr + vma->heap->static_data_carveout_size) &&
+       vma->size <= 8 * 1024 * 1024) {
+      struct pvr_srv_winsys_vma *evict = NULL;
+
+      pthread_mutex_lock(&srv_ws->vma_cache_lock);
+      if (srv_ws->vma_cache_count == ARRAY_SIZE(srv_ws->vma_cache) ||
+          srv_ws->vma_cache_bytes + vma->size > 64 * 1024 * 1024) {
+         if (srv_ws->vma_cache_count) {
+            evict = srv_ws->vma_cache[0];
+            srv_ws->vma_cache_bytes -= evict->base.size;
+            srv_ws->vma_cache[0] =
+               srv_ws->vma_cache[--srv_ws->vma_cache_count];
+         }
+      }
+      if (srv_ws->vma_cache_count < ARRAY_SIZE(srv_ws->vma_cache) &&
+          srv_ws->vma_cache_bytes + vma->size <= 64 * 1024 * 1024) {
+         srv_ws->vma_cache[srv_ws->vma_cache_count++] = srv_vma;
+         srv_ws->vma_cache_bytes += vma->size;
+         srv_vma = NULL;
+      }
+      pthread_mutex_unlock(&srv_ws->vma_cache_lock);
+
+      if (evict)
+         pvr_srv_winsys_vma_release(&evict->base);
+      if (!srv_vma)
+         return;
+   }
+
+   pvr_srv_winsys_vma_release(vma);
+}
+
+static void pvr_srv_winsys_vma_release(struct pvr_winsys_vma *vma)
 {
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(vma->heap->ws);
    struct pvr_srv_winsys_vma *srv_vma = to_pvr_srv_winsys_vma(vma);

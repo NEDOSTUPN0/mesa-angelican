@@ -155,10 +155,9 @@ rogue_get_isp_num_tiles_xy(const struct pvr_device_info *dev_info,
    *y_out = DIV_ROUND_UP(height * scale_y, tile_samples_y);
 
    if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
-      assert(PVR_GET_FEATURE_VALUE(dev_info,
-                                   simple_parameter_format_version,
-                                   0U) == 2U);
-      /* Align to a 2x2 tile block. */
+      /* Align to a 2x2 tile block. Required for format version 2; release
+       * builds (img-pvr, tested with depth on GE8320) also do it for version 1.
+       */
       *x_out = ALIGN_POT(*x_out, 2);
       *y_out = ALIGN_POT(*y_out, 2);
    }

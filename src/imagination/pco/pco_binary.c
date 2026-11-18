@@ -19,6 +19,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 /**
  * \brief Encodes instruction group alignment.
@@ -69,7 +70,16 @@ static unsigned pco_encode_igrp(struct util_dynarray *buf, pco_igrp *igrp)
    bytes_encoded += pco_igrp_hdr_map_encode(ptr, igrp);
 
    /* Instructions. */
+   if (igrp->sop) {
+      ptr = util_dynarray_grow(buf, uint8_t, PCO_SOP_INSTR_BYTES);
+      memcpy(ptr, igrp->sop, PCO_SOP_INSTR_BYTES);
+      bytes_encoded += PCO_SOP_INSTR_BYTES;
+   }
+
    pco_foreach_phase_in_igrp_rev (igrp, p) {
+      if (igrp->sop)
+         break;
+
       ptr = util_dynarray_grow(buf, uint8_t, igrp->enc.len.instrs[p]);
       bytes_encoded += pco_instr_map_encode(ptr, igrp, p);
    }
@@ -157,4 +167,34 @@ const void *pco_shader_binary_data(pco_shader *shader)
    if (!shader)
       return NULL;
    return shader->binary.data;
+}
+
+/**
+ * \brief Replaces the encoded binary of a shader with the contents of a file.
+ *
+ * Debug aid for experimenting with hand-assembled USC code: the shader keeps
+ * its data (register counts, features used), only the code changes.
+ *
+ * \param[in,out] shader PCO shader.
+ * \param[in] path File containing the raw USC code.
+ * \return True if the binary was replaced.
+ */
+bool pco_shader_override_binary(pco_shader *shader, const char *path)
+{
+   FILE *f = fopen(path, "rb");
+   if (!f)
+      return false;
+
+   uint8_t buf[4096];
+   size_t size = fread(buf, 1, sizeof(buf), f);
+   fclose(f);
+
+   if (!size)
+      return false;
+
+   util_dynarray_clear(&shader->binary);
+   void *dst = util_dynarray_grow_bytes(&shader->binary, 1, size);
+   memcpy(dst, buf, size);
+
+   return true;
 }

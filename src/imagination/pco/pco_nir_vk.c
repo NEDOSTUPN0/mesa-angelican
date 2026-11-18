@@ -140,8 +140,11 @@ add_txf_sampler(nir_builder *b, nir_tex_instr *tex, pco_common_data *common)
    pco_unpack_desc(tex->texture_index, &desc_set, &binding);
    nir_def *elem = deref_src->src.ssa;
 
-   /* If it's not a combined image/sampler, use the point sampler. */
-   if (!is_comb_img_smp(desc_set, binding, common)) {
+   /* XCLIPSE: always use the point sampler. Without integer lookups txf
+    * samples at non-normalized float coords x.0, and a combined sampler with
+    * linear filtering then blends texels x-1 and x (seen on the GE8320).
+    */
+   {
       desc_set = PCO_POINT_SAMPLER;
       binding = PCO_POINT_SAMPLER;
       elem = nir_imm_int(b, 0);

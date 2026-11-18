@@ -57,6 +57,13 @@ struct pvr_bo {
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
    uint32_t ref_count;
+
+   /* Set for PVR_BO_ALLOC_FLAG_REUSABLE BOs: the key of the device BO cache. */
+   struct list_head cache_link;
+   struct pvr_winsys_heap *cache_heap;
+   uint64_t cache_size;
+   uint64_t cache_alignment;
+   uint64_t cache_flags;
 };
 
 struct pvr_suballocator {
@@ -116,6 +123,13 @@ struct pvr_suballoc_bo {
  * firmware processor.
  */
 #define PVR_BO_ALLOC_FLAG_PM_FW_PROTECT BITFIELD_BIT(3U)
+/**
+ * \brief Flag passed to #pvr_bo_alloc() to allow the buffer to be kept in a
+ * device cache when freed and handed out again for an allocation with the same
+ * heap, size, alignment and flags. The contents of a reused buffer are not
+ * zeroed.
+ */
+#define PVR_BO_ALLOC_FLAG_REUSABLE BITFIELD_BIT(4U)
 
 VkResult pvr_bo_alloc(struct pvr_device *device,
                       struct pvr_winsys_heap *heap,

@@ -443,6 +443,8 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
    }
 
    pvr_srv_sync_prim_block_finish(srv_ws);
+   pvr_srv_winsys_vma_cache_flush(srv_ws);
+   pthread_mutex_destroy(&srv_ws->vma_cache_lock);
    pvr_srv_memctx_finish(srv_ws);
    vk_free(ws->alloc, srv_ws);
    pvr_srv_connection_destroy(fd);
@@ -754,6 +756,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    }
 
    srv_ws->base.render_fd = render_fd;
+   pthread_mutex_init(&srv_ws->vma_cache_lock, NULL);
    srv_ws->base.display_fd = display_fd;
    srv_ws->base.alloc = alloc;
 

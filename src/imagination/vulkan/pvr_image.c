@@ -24,6 +24,7 @@
 #include "pvr_image.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -37,8 +38,11 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
+#include "util/detect_os.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/u_math.h"
+#include "vk_android.h"
 #include "vk_format.h"
 #include "vk_image.h"
 #include "vk_log.h"
@@ -258,6 +262,72 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
    return VK_SUCCESS;
 }
 
+#if DETECT_OS_ANDROID
+/* XCLIPSE: swapchain images of the Android loader come with a gralloc buffer
+ * (VkNativeBufferANDROID) that is imported as a linear image. The fallback
+ * gralloc parser reports no modifier for IMG gralloc buffers; those are linear.
+ */
+static VkResult pvr_create_anb_image(struct pvr_device *device,
+                                     const VkImageCreateInfo *pCreateInfo,
+                                     const VkAllocationCallbacks *pAllocator,
+                                     VkImage *pImage)
+{
+   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
+   VkSubresourceLayout layout;
+   VkResult result;
+
+   result = vk_android_get_anb_layout(pCreateInfo, &mod_info, &layout, 1);
+   if (result != VK_SUCCESS)
+      return vk_error(device, result);
+
+   if (mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID)
+      mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+
+   if (mod_info.drmFormatModifier != DRM_FORMAT_MOD_LINEAR)
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   mod_info.pNext = pCreateInfo->pNext;
+
+   VkImageCreateInfo create_info = *pCreateInfo;
+   create_info.pNext = &mod_info;
+   create_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+
+   uint64_t modifier;
+   result = pvr_pick_modifier(&create_info,
+                              get_pbe_stride_align(&device->pdevice->dev_info),
+                              &modifier);
+   if (result != VK_SUCCESS) {
+      mesa_loge("gralloc buffer layout unusable: %ux%u, row pitch %" PRIu64,
+                create_info.extent.width,
+                create_info.extent.height,
+                (uint64_t)layout.rowPitch);
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+
+   struct pvr_image *image =
+      vk_image_create(&device->vk, &create_info, pAllocator, sizeof(*image));
+   if (!image)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   pvr_image_init(device, &create_info, image);
+
+   result = vk_android_import_anb(&device->vk,
+                                  &create_info,
+                                  pAllocator,
+                                  &image->vk);
+   if (result != VK_SUCCESS) {
+      pvr_DestroyImage(pvr_device_to_handle(device),
+                       pvr_image_to_handle(image),
+                       pAllocator);
+      return vk_error(device, result);
+   }
+
+   *pImage = pvr_image_to_handle(image);
+
+   return VK_SUCCESS;
+}
+#endif
+
 VkResult pvr_CreateImage(VkDevice _device,
                          const VkImageCreateInfo *pCreateInfo,
                          const VkAllocationCallbacks *pAllocator,
@@ -265,6 +335,11 @@ VkResult pvr_CreateImage(VkDevice _device,
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    struct pvr_image *image;
+
+#if DETECT_OS_ANDROID
+   if (vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID))
+      return pvr_create_anb_image(device, pCreateInfo, pAllocator, pImage);
+#endif
 
    if (wsi_common_is_swapchain_image(pCreateInfo)) {
       return wsi_common_create_swapchain_image(&device->pdevice->wsi_device,

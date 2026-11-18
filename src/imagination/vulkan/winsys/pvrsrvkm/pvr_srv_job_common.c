@@ -35,30 +35,17 @@
 
 VkResult pvr_srv_create_timeline(int render_fd, int *const fd_out)
 {
-   const char *render_path;
-   VkResult result;
    int fd;
 
-   render_path = drmGetRenderDeviceNameFromFd(render_fd);
-   if (!render_path) {
-      return vk_errorf(NULL,
-                       VK_ERROR_UNKNOWN,
-                       "Could not get render path from fd.");
-   }
+   (void)render_fd;
 
-   fd = open(render_path, O_CLOEXEC | O_RDWR);
-   drmFree((void *)render_path);
+   /* XCLIPSE: on DDK 1.11 a timeline is an open of /dev/pvr_sync, not of the render node. */
+   fd = open("/dev/pvr_sync", O_CLOEXEC | O_RDWR);
    if (fd == -1) {
       return vk_errorf(NULL,
                        VK_ERROR_UNKNOWN,
                        "Could not create timeline fd, errno: %s",
                        strerror(errno));
-   }
-
-   result = pvr_srv_init_module(fd, PVR_SRVKM_MODULE_TYPE_SYNC);
-   if (result != VK_SUCCESS) {
-      close(fd);
-      return result;
    }
 
    *fd_out = fd;

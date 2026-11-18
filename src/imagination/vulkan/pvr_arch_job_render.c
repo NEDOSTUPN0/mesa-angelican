@@ -21,6 +21,7 @@
  * SOFTWARE.
  */
 
+#include <stdlib.h>
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -126,7 +127,22 @@ void pvr_arch_rt_mtile_info_init(const struct pvr_device_info *dev_info,
 
    rogue_get_num_macrotiles_xy(dev_info, &info->mtiles_x, &info->mtiles_y);
 
-   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
+   if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) &&
+       PVR_GET_FEATURE_VALUE(dev_info, simple_parameter_format_version, 0) == 1) {
+      /* XCLIPSE: simple parameter format v1 (GE8300/GE8320) has a single
+       * macrotile (rogue_get_num_macrotiles_xy()), which has to span the
+       * whole render. The vendor driver of the GE8320 sizes it to exactly
+       * the number of tiles (7x3 for 100x36, 4x4 for 64x64).
+       */
+      info->mtile_x1 = info->num_tiles_x;
+      info->mtile_y1 = info->num_tiles_y;
+      info->mtile_x2 = 0;
+      info->mtile_y2 = 0;
+      info->mtile_x3 = 0;
+      info->mtile_y3 = 0;
+      info->x_tile_max = info->num_tiles_x - 1;
+      info->y_tile_max = info->num_tiles_y - 1;
+   } else if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
       assert(PVR_GET_FEATURE_VALUE(dev_info,
                                    simple_parameter_format_version,
                                    0) == 2);
@@ -551,9 +567,14 @@ static void pvr_rt_dataset_ws_create_info_init(
    create_info->samples = rt_dataset->samples;
    create_info->layers = rt_dataset->layers;
 
-   /* ISP register values. */
-   if (PVR_HAS_ENHANCEMENT(dev_info, 42307) &&
-       !(PVR_HAS_FEATURE(dev_info, roguexe) && mtile_info->tile_size_x == 16)) {
+   /* ISP merge register values. The DDK 1.13 vendor driver on GE8320 passes 0
+    * for all six (RGXCreateHWRTDataSet logged from the kernel), so skip them
+    * on the srv/1.13 path unless PVR_ISP_MERGE is set.
+    */
+   if (getenv("PVR_ISP_MERGE") && PVR_HAS_ENHANCEMENT(dev_info, 42307) &&
+       (!(PVR_HAS_FEATURE(dev_info, roguexe) && mtile_info->tile_size_x == 16) ||
+        PVR_GET_FEATURE_VALUE(dev_info, simple_parameter_format_version, 0) ==
+           1)) {
       float value;
 
       if (rt_dataset->width != 0) {
@@ -1088,6 +1109,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
           0,
           ROGUE_KMD_STREAM_USC_CLEAR_REGISTER_COUNT *
              PVR_DW_TO_BYTES(pvr_cmd_length(CR_USC_CLEAR_REGISTER)));
+   memcpy(stream_ptr, job->usc_clear_register, sizeof(job->usc_clear_register));
    stream_ptr += ROGUE_KMD_STREAM_USC_CLEAR_REGISTER_COUNT *
                  pvr_cmd_length(CR_USC_CLEAR_REGISTER);
 
@@ -1101,6 +1123,12 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
        *  - zload_format is set to a sensible default above, and
        *  - job->depth_clear_value is set to a sensible default in that case.
        */
+      /* GE8320 (DDK 1.13): the ISP keeps depth as float internally and the
+       * vendor driver always programs the background depth as an IEEE float;
+       * a unorm value here reads as ~0 and breaks every depth compare.
+       */
+      zload_format = ROGUE_CR_ZLS_FORMAT_TYPE_F32Z;
+
       switch (zload_format) {
       case ROGUE_CR_ZLS_FORMAT_TYPE_F32Z:
       case ROGUE_CR_ZLS_FORMAT_TYPE_F64Z:

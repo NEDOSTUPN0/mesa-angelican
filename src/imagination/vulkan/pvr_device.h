@@ -41,6 +41,9 @@ struct pvr_device_static_clear_state;
 struct pvr_instance;
 struct pvr_queue;
 struct pvr_render_target;
+struct pvr_rt_cache_entry;
+
+#define PVR_RT_CACHE_SIZE 8U
 
 struct pvr_compute_query_shader {
    struct pvr_suballoc_bo *usc_bo;
@@ -113,6 +116,12 @@ struct pvr_device {
       struct pvr_pds_upload sw_compute_barrier_pds;
    } idfwdf_state;
 
+   /* Zero-filled texture whose state is written into null image descriptors,
+    * so that shaders can sample them without checking for null first.
+    */
+   struct pvr_bo *null_tex_bo;
+   struct pvr_image_descriptor null_image_state;
+
    struct pvr_device_static_clear_state *static_clear_state;
 
    struct {
@@ -139,6 +148,10 @@ struct pvr_device {
    struct pvr_spm_scratch_buffer_store spm_scratch_buffer_store;
 
    struct pvr_bo_store *bo_store;
+
+   simple_mtx_t bo_cache_mtx;
+   struct list_head bo_cache;
+   uint32_t bo_cache_count;
 
    struct pvr_bo *robustness_buffer;
 
@@ -169,6 +182,14 @@ struct pvr_device {
 
    simple_mtx_t rs_mtx;
    struct list_head render_states;
+   uint32_t render_states_cached;
+
+   /* XCLIPSE: render targets for dynamic rendering, kept for the device's lifetime and reused by
+    * every render of the same size, the way a framebuffer keeps its own. Without them each
+    * vkCmdBeginRendering built a fresh RT dataset (kernel free list, HWRT data and their BOs).
+    */
+   simple_mtx_t rt_cache_mtx;
+   struct pvr_rt_cache_entry *rt_cache[PVR_RT_CACHE_SIZE];
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
@@ -233,6 +254,15 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
 void pvr_rstate_entry_add(struct pvr_device *device,
                           struct pvr_render_state *rstate);
 
+struct pvr_render_state *
+pvr_rstate_cache_find(struct pvr_device *device,
+                      struct pvr_render_state *rstate,
+                      const struct pvr_renderpass_hwsetup_render *hw_render);
+void pvr_rstate_cache_insert(struct pvr_device *device,
+                             struct pvr_render_state *rstate,
+                             const struct pvr_renderpass_hwsetup_render *hw_render);
+void pvr_rstate_cache_ref(struct pvr_device *device,
+                          const struct pvr_render_state *rstate);
 void pvr_rstate_entry_remove(struct pvr_device *device,
                              const struct pvr_render_state *rstate);
 

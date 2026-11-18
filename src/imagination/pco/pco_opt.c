@@ -20,6 +20,7 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stdlib.h>
 
 /** Source use. */
 struct pco_use {
@@ -250,8 +251,27 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
     * Make sure to check in can_back_prop_instr when implementing this.
     * We're fine for now since mov has no settable dest mods.
     */
-   if (use->instr->op != PCO_OP_MOV || pco_ref_has_mods_set(*use->psrc))
+   if (pco_ref_has_mods_set(*use->psrc))
       return false;
+
+   if (use->instr->op != PCO_OP_MOV) {
+      /* fsat (fadd.sat x, 0) of a single-use fadd/fmul/fmad result: set the
+       * saturate modifier on the producer instead.
+       */
+      pco_instr *sat = use->instr;
+      bool is_fsat = sat->op == PCO_OP_FADD && pco_instr_get_sat(sat) &&
+                     use->psrc == &sat->src[0] &&
+                     !pco_ref_has_mods_set(sat->src[1]) &&
+                     pco_refs_are_equal(sat->src[1], pco_zero, true);
+
+      if (!is_fsat || (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
+                       instr->op != PCO_OP_FMAD))
+         return false;
+
+      if (pco_ref_is_reg(sat->dest[0]) &&
+          pco_ref_get_reg_class(sat->dest[0]) == PCO_REG_CLASS_PIXOUT)
+         return false;
+   }
 
    if (!can_back_prop_instr(instr, use->instr))
       return false;
@@ -263,7 +283,15 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
 
    if (pco_ref_is_reg(*pdest_from) &&
        pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_PIXOUT) {
-      return false;
+      /* Only packs are written straight to the pixel output: this is the
+       * common end of a fragment shader and saves an instruction group.
+       */
+      static int pixout_back_prop = -1;
+      if (pixout_back_prop < 0)
+         pixout_back_prop = !getenv("PCO_NO_PIXOUT_BACK_PROP");
+
+      if (!pixout_back_prop || instr->op != PCO_OP_PCK)
+         return false;
 
       bool has_isp_fb = false;
 
@@ -391,7 +419,120 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
       return false;
    }
 
+   /* sopconv(mul) factors: only S1 (the B factor) is restricted to two bank
+    * bits; keep it in a temp, everything else may come from shared regs.
+    */
+   if (to_instr->op == PCO_OP_SOPCONVMUL) {
+      if (pco_ref_has_mods_set(*from) || !pco_ref_is_reg(*from) ||
+          pco_ref_get_reg_class(*from) != PCO_REG_CLASS_SHARED ||
+          to_src_index == 0 || to_src_index == 3)
+         return false;
+   } else if (to_instr->op == PCO_OP_SOPCONV) {
+      if (pco_ref_has_mods_set(*from) || !pco_ref_is_reg(*from) ||
+          pco_ref_get_reg_class(*from) != PCO_REG_CLASS_SHARED ||
+          to_src_index == 2)
+         return false;
+   } else if (to_instr->op == PCO_OP_SOPBLEND) {
+      return false;
+   }
+
    return true;
+}
+
+/**
+ * \brief Checks if an instruction is a plain scalar load of a register that
+ * is never written by the shader.
+ *
+ * Shared registers hold constants/uniforms set up before the shader runs in
+ * the vertex and fragment stages, so loads from them can be propagated like
+ * movs; the legalizer re-inserts a mov where the hardware can't encode the
+ * register as that source.
+ *
+ * \param[in] instr Instruction.
+ * \return True if the instruction is such a load.
+ */
+static inline bool is_ro_reg_load(const pco_instr *instr)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = !getenv("PCO_NO_SHARED_FWD_PROP");
+
+   if (!enabled || instr->op != PCO_OP_MBYP)
+      return false;
+
+   const pco_shader *shader = instr->parent_func->parent_shader;
+   if (shader->is_internal)
+      return false;
+
+   if (shader->stage != MESA_SHADER_FRAGMENT &&
+       shader->stage != MESA_SHADER_VERTEX)
+      return false;
+
+   if (instr->num_dests != 1 || instr->num_srcs != 1)
+      return false;
+
+   pco_ref src = instr->src[0];
+   if (!pco_ref_is_reg(src) ||
+       pco_ref_get_reg_class(src) != PCO_REG_CLASS_SHARED)
+      return false;
+
+   if (!pco_ref_is_scalar(src) || !pco_ref_is_scalar(instr->dest[0]) ||
+       pco_ref_has_mods_set(src))
+      return false;
+
+   if (pco_instr_get_rpt(instr) > 1)
+      return false;
+
+   if (pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX)
+      return false;
+
+   return true;
+}
+
+/**
+ * \brief Swaps the first two sources of a commutative instruction if only
+ * that makes their hardware source mappings valid.
+ *
+ * E.g. shared registers can't be encoded as S1, so fmul(temp, shared) would
+ * need a mov that fmul(shared, temp) doesn't.
+ *
+ * \param[in,out] instr Instruction.
+ */
+static inline void try_commute_srcs(pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_FMUL:
+   case PCO_OP_FADD:
+   case PCO_OP_FMAD:
+      break;
+
+   default:
+      return;
+   }
+
+   const struct pco_op_info *info = &pco_op_info[instr->op];
+   if (!info->src_intrn_map[0] || !info->src_intrn_map[1])
+      return;
+
+   enum pco_io io0 = PCO_IO_S0 + info->src_intrn_map[0] - 1;
+   enum pco_io io1 = PCO_IO_S0 + info->src_intrn_map[1] - 1;
+   pco_ref *src0 = &instr->src[0];
+   pco_ref *src1 = &instr->src[1];
+
+   if (ref_src_map_valid(*src0, io0, NULL) &&
+       ref_src_map_valid(*src1, io1, NULL))
+      return;
+
+   if (pco_ref_has_mods_set(*src0) || pco_ref_has_mods_set(*src1))
+      return;
+
+   if (!ref_src_map_valid(*src1, io0, NULL) ||
+       !ref_src_map_valid(*src0, io1, NULL))
+      return;
+
+   pco_ref tmp = *src0;
+   *src0 = *src1;
+   *src1 = tmp;
 }
 
 /**
@@ -408,7 +549,10 @@ static inline bool try_fwd_prop_instr(pco_instr **writes, pco_instr *instr)
    pco_foreach_instr_src_ssa (psrc, instr) {
       pco_instr *parent_instr = writes[psrc->val];
 
-      if (!parent_instr || parent_instr->op != PCO_OP_MOV)
+      if (!parent_instr)
+         continue;
+
+      if (parent_instr->op != PCO_OP_MOV && !is_ro_reg_load(parent_instr))
          continue;
 
       if (!can_fwd_prop_src(instr, psrc, &parent_instr->src[0]))
@@ -435,6 +579,9 @@ static inline bool try_fwd_prop_instr(pco_instr **writes, pco_instr *instr)
       progress = true;
    }
 
+   if (progress)
+      try_commute_srcs(instr);
+
    return progress;
 }
 
@@ -458,6 +605,81 @@ static inline bool pco_opt_fwd_prop(pco_shader *shader)
          }
 
          progress |= try_fwd_prop_instr(writes, instr);
+      }
+
+      ralloc_free(writes);
+   }
+
+   return progress;
+}
+
+/**
+ * \brief Replaces a vec of consecutive shared registers that feeds a repeated
+ * pck with the shared register range itself.
+ *
+ * E.g. "vec %v, sh0, sh1, sh2, sh3; rpt4 pck po0, %v" otherwise becomes four
+ * movs into temps after RA; pck can read shared registers directly.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if any sources were replaced.
+ */
+static bool pco_opt_shared_vecs(pco_shader *shader)
+{
+   static int disabled = -1;
+   if (disabled < 0)
+      disabled = !!getenv("PCO_NO_SHARED_VECS");
+
+   if (disabled || shader->is_internal ||
+       (shader->stage != MESA_SHADER_FRAGMENT &&
+        shader->stage != MESA_SHADER_VERTEX))
+      return false;
+
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_instr **writes =
+         rzalloc_array_size(NULL, sizeof(*writes), func->next_ssa);
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_dest_ssa (pdest, instr) {
+            writes[pdest->val] = instr;
+         }
+
+         if (instr->op != PCO_OP_PCK)
+            continue;
+
+         pco_ref *psrc = &instr->src[0];
+         if (!pco_ref_is_ssa(*psrc) || pco_ref_has_mods_set(*psrc))
+            continue;
+
+         pco_instr *vec = writes[psrc->val];
+         if (!vec || vec->op != PCO_OP_VEC ||
+             vec->num_srcs != pco_ref_get_chans(*psrc))
+            continue;
+
+         bool ok = true;
+         unsigned base = 0;
+         for (unsigned u = 0; u < vec->num_srcs; u++) {
+            pco_ref c = vec->src[u];
+            if (!pco_ref_is_reg(c) ||
+                pco_ref_get_reg_class(c) != PCO_REG_CLASS_SHARED ||
+                !pco_ref_is_scalar(c) || pco_ref_has_mods_set(c) ||
+                pco_ref_get_bits(c) != 32) {
+               ok = false;
+               break;
+            }
+
+            if (u == 0)
+               base = pco_ref_get_reg_index(c);
+            else if (pco_ref_get_reg_index(c) != base + u)
+               ok = false;
+         }
+
+         if (!ok)
+            continue;
+
+         *psrc = pco_ref_hwreg_vec(base, PCO_REG_CLASS_SHARED, vec->num_srcs);
+         progress = true;
       }
 
       ralloc_free(writes);
@@ -553,6 +775,7 @@ bool pco_opt(pco_shader *shader)
    PCO_PASS(progress, shader, pco_opt_prep_mods, &ctx);
    PCO_PASS(progress, shader, pco_opt_back_prop);
    PCO_PASS(progress, shader, pco_opt_fwd_prop);
+   PCO_PASS(progress, shader, pco_opt_shared_vecs);
    /* TODO: Track whether there are any comp instructions referencing hw
     * registers resulting from the previous passes, and only run
     * pco_opt_prop_hw_comps if this is the case.
@@ -679,16 +902,6 @@ bool pco_dce(pco_shader *shader)
    return progress;
 }
 
-static inline bool only_uncollated_elems(pco_instr *vec)
-{
-   pco_foreach_instr_src (psrc, vec) {
-      if (pco_ref_get_chans(*psrc) > 1)
-         return false;
-   }
-
-   return true;
-}
-
 /**
  * \brief Shrinks vectors with unused components.
  *
@@ -702,10 +915,6 @@ bool pco_shrink_vecs(pco_shader *shader)
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func (vec, func) {
          if (vec->op != PCO_OP_VEC)
-            continue;
-
-         /* Can't shrink if has collated elems. */
-         if (!only_uncollated_elems(vec))
             continue;
 
          pco_ref *pdest = &vec->dest[0];
@@ -736,13 +945,23 @@ bool pco_shrink_vecs(pco_shader *shader)
          ++chans_used;
          assert(chans_used <= chans);
 
+         /* Sources can be vectors themselves; only whole sources can be
+          * dropped.
+          */
+         unsigned srcs_used = 0;
+         unsigned chans_kept = 0;
+         while (chans_kept < chans_used) {
+            assert(srcs_used < vec->num_srcs);
+            chans_kept += pco_ref_get_chans(vec->src[srcs_used++]);
+         }
+
          /* Whole vec used, skip. */
-         if (chans_used == chans)
+         if (chans_kept >= chans)
             continue;
 
          /* Update the vec. */
-         vec->num_srcs = chans_used;
-         *pdest = pco_ref_chans(*pdest, chans_used);
+         vec->num_srcs = srcs_used;
+         *pdest = pco_ref_chans(*pdest, chans_kept);
 
          progress = true;
       }

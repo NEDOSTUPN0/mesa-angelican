@@ -133,18 +133,22 @@
 #define SUPPORT_BUFFER_SYNC_SET_OFFSET BITFIELD_BIT(11U)
 #define OPTIONS_BIT31 BITFIELD_BIT(31U)
 
-#define RGX_BUILD_OPTIONS                       \
-   (SUPPORT_RGX_SET_OFFSET | DEBUG_SET_OFFSET | \
-    SUPPORT_BUFFER_SYNC_SET_OFFSET | OPTIONS_BIT31)
+/* Services DDK 1.13ED5776728 (GE8320, MT6765 vendor kernel): the only option its kernel
+ * insists on is bit 4 ("extra options present in KM driver: (0x10)"); measured with
+ * tools/pvr/alignprobe.py. */
+#define RGX_BUILD_OPTIONS BITFIELD_BIT(4U)
+
+#define PVR_SRV_BRIDGE_RGXHWPERF 134UL
+#define PVR_SRV_BRIDGE_RGXHWPERF_RGXGETHWPERFBVNCFEATUREFLAGS 4UL
 
 #define PVR_SRV_VERSION_MAJ 1U
-#define PVR_SRV_VERSION_MIN 17U
+#define PVR_SRV_VERSION_MIN 13U
 
 #define PVR_SRV_VERSION                                              \
    (((uint32_t)((uint32_t)(PVR_SRV_VERSION_MAJ) & 0xFFFFU) << 16U) | \
     (((PVR_SRV_VERSION_MIN) & 0xFFFFU) << 0U))
 
-#define PVR_SRV_VERSION_BUILD 6256262
+#define PVR_SRV_VERSION_BUILD 5776728
 
 /*! This flags gets set if the client is 64 Bit compatible. */
 #define PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT BITFIELD_BIT(5U)
@@ -1074,6 +1078,8 @@ pvr_srv_rgx_create_hwrt_dataset(int fd,
                                 void **hwrt_dataset_out);
 
 void pvr_srv_rgx_destroy_hwrt_dataset(int fd, void *hwrt_dataset);
+/* DDK 1.11: the firmware address of an HWRT data, for the TA and 3D commands. */
+uint32_t pvr_srv_rgx_hwrt_data_fw_addr(void *hwrt_data);
 
 VkResult pvr_srv_rgx_create_free_list(int fd,
                                       void *mem_ctx_priv_data,

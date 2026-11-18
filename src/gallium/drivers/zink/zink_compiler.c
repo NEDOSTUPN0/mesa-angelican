@@ -4081,10 +4081,40 @@ add_derefs(nir_shader *nir)
                                      nir_metadata_control_flow, NULL);
 }
 
+/* GLSL leaves min/max/clamp/saturate of NaN undefined, but glsl_to_nir marks
+ * them NaN-preserving; a Vulkan driver then has to emit explicit NaN checks
+ * (on PowerVR this triples the cost of every clamp in UI shaders).
+ */
+static bool
+drop_minmax_nan_preserve_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   switch (alu->op) {
+   case nir_op_fmin:
+   case nir_op_fmax:
+   case nir_op_fsat:
+      if (!(alu->fp_math_ctrl & nir_fp_preserve_nan) || (alu->fp_math_ctrl & nir_fp_exact) == nir_fp_exact)
+         return false;
+      alu->fp_math_ctrl &= ~nir_fp_preserve_nan;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+drop_minmax_nan_preserve(nir_shader *nir)
+{
+   return nir_shader_alu_pass(nir, drop_minmax_nan_preserve_instr, nir_metadata_all, NULL);
+}
+
 static struct zink_shader_object
 compile_module(struct zink_screen *screen, struct zink_shader *zs, nir_shader *nir, bool can_shobj, struct zink_program *pg)
 {
    prune_io(nir);
+
+   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA &&
+       !debug_get_bool_option("ZINK_NAN_PRESERVE_MINMAX", false))
+      NIR_PASS(_, nir, drop_minmax_nan_preserve);
 
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
 

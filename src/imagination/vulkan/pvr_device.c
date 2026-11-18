@@ -164,9 +164,152 @@ void pvr_rstate_entry_add(struct pvr_device *device,
    simple_mtx_unlock(&device->rs_mtx);
 }
 
+#define PVR_RSTATE_CACHE_MAX 32
+
+static uint64_t pvr_rstate_cache_clock;
+
+static bool pvr_rstate_cache_match(const struct pvr_render_state *a,
+                                   const struct pvr_render_state *b,
+                                   const struct pvr_renderpass_hwsetup_render *hw)
+{
+   return a->width == b->width && a->height == b->height &&
+          a->layers == b->layers &&
+          a->width_alignment == b->width_alignment &&
+          a->height_alignment == b->height_alignment &&
+          a->scratch_buffer_size == b->scratch_buffer_size &&
+          a->cache_sample_count == hw->sample_count &&
+          a->cache_output_regs_count == hw->output_regs_count &&
+          a->cache_tile_buffers_count == hw->tile_buffers_count;
+}
+
+/* Dynamic renders create a render state (SPM EOT/background programs, PPP
+ * state, scratch buffer) per render and destroy it with the command buffer,
+ * i.e. every frame. Reuse a set-up state of the same shape instead: if one is
+ * cached, the not yet set up rstate is dropped and the cached one returned.
+ */
+struct pvr_render_state *
+pvr_rstate_cache_find(struct pvr_device *device,
+                      struct pvr_render_state *rstate,
+                      const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   static int disabled = -1;
+   if (disabled < 0)
+      disabled = !!getenv("PVR_NO_RSTATE_CACHE");
+   if (disabled)
+      return NULL;
+
+   struct pvr_render_state *found = NULL;
+
+   simple_mtx_lock(&device->rs_mtx);
+   list_for_each_entry (struct pvr_render_state,
+                        entry,
+                        &device->render_states,
+                        link) {
+      if (entry->cached && pvr_rstate_cache_match(entry, rstate, hw_render)) {
+         found = entry;
+         break;
+      }
+   }
+
+   static int debug = -1;
+   if (debug < 0)
+      debug = !!getenv("PVR_RSTATE_DEBUG");
+   if (debug && !found) {
+      fprintf(stderr,
+              "pvr rstate miss: %ux%u layers %u wa %u ha %u scratch %llu samples %u regs %u tiles %u cached %u\n",
+              rstate->width, rstate->height, rstate->layers,
+              rstate->width_alignment, rstate->height_alignment,
+              (unsigned long long)rstate->scratch_buffer_size,
+              hw_render->sample_count, hw_render->output_regs_count,
+              hw_render->tile_buffers_count, device->render_states_cached);
+   }
+
+   if (found) {
+      found->cache_last_use = ++pvr_rstate_cache_clock;
+      /* rstate was never set up: nothing to clean up. */
+      list_del(&rstate->link);
+      vk_free(&device->vk.alloc, rstate);
+   }
+   simple_mtx_unlock(&device->rs_mtx);
+
+   return found;
+}
+
+void pvr_rstate_cache_insert(struct pvr_device *device,
+                             struct pvr_render_state *rstate,
+                             const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   static int disabled = -1;
+   if (disabled < 0)
+      disabled = !!getenv("PVR_NO_RSTATE_CACHE");
+   if (disabled)
+      return;
+
+   static int cache_max = -1;
+   if (cache_max < 0) {
+      const char *s = getenv("PVR_RSTATE_CACHE_MAX");
+      cache_max = s ? atoi(s) : PVR_RSTATE_CACHE_MAX;
+   }
+
+   simple_mtx_lock(&device->rs_mtx);
+   if (device->render_states_cached >= (uint32_t)cache_max) {
+      /* Full: evict the least recently used state nobody references, so a
+       * new working set (e.g. other blur mip sizes) gets cached instead of
+       * being set up and torn down on every frame.
+       */
+      struct pvr_render_state *lru = NULL;
+      list_for_each_entry (struct pvr_render_state,
+                           entry,
+                           &device->render_states,
+                           link) {
+         if (entry->cached && !entry->cache_users &&
+             (!lru || entry->cache_last_use < lru->cache_last_use)) {
+            lru = entry;
+         }
+      }
+      if (lru) {
+         pvr_render_state_cleanup(device, &device->vk.alloc, lru);
+         list_del(&lru->link);
+         vk_free(&device->vk.alloc, lru);
+         device->render_states_cached--;
+      }
+   }
+   if (device->render_states_cached < (uint32_t)cache_max) {
+      rstate->cached = true;
+      rstate->cache_users = 0;
+      rstate->cache_last_use = ++pvr_rstate_cache_clock;
+      rstate->cache_sample_count = hw_render->sample_count;
+      rstate->cache_output_regs_count = hw_render->output_regs_count;
+      rstate->cache_tile_buffers_count = hw_render->tile_buffers_count;
+      device->render_states_cached++;
+   }
+   simple_mtx_unlock(&device->rs_mtx);
+}
+
+void pvr_rstate_cache_ref(struct pvr_device *device,
+                          const struct pvr_render_state *rstate)
+{
+   if (!rstate || !rstate->cached)
+      return;
+
+   simple_mtx_lock(&device->rs_mtx);
+   ((struct pvr_render_state *)rstate)->cache_users++;
+   simple_mtx_unlock(&device->rs_mtx);
+}
+
 void pvr_rstate_entry_remove(struct pvr_device *device,
                              const struct pvr_render_state *rstate)
 {
+   if (rstate && rstate->cached) {
+      struct pvr_render_state *cached = (struct pvr_render_state *)rstate;
+
+      simple_mtx_lock(&device->rs_mtx);
+      if (cached->cache_users)
+         cached->cache_users--;
+      simple_mtx_unlock(&device->rs_mtx);
+      return;
+   }
+
    simple_mtx_lock(&device->rs_mtx);
    assert(rstate);
 

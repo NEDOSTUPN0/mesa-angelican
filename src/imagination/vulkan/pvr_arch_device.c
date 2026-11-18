@@ -491,8 +491,60 @@ err_free_usc_program:
    return result;
 }
 
+#define PVR_NULL_TEX_SIZE 8U
+
+static VkResult pvr_device_init_null_tex_state(struct pvr_device *device)
+{
+   struct pvr_texture_state_info tex_info;
+   VkResult result;
+
+   result = pvr_bo_alloc(device,
+                         device->heaps.general_heap,
+                         PVR_NULL_TEX_SIZE * PVR_NULL_TEX_SIZE * 4,
+                         4,
+                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                         &device->null_tex_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   memset(device->null_tex_bo->bo->map,
+          0,
+          PVR_NULL_TEX_SIZE * PVR_NULL_TEX_SIZE * 4);
+   pvr_bo_cpu_unmap(device, device->null_tex_bo);
+
+   tex_info = (struct pvr_texture_state_info){
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .mem_layout = PVR_MEMLAYOUT_LINEAR,
+      .type = VK_IMAGE_VIEW_TYPE_2D,
+      .tex_state_type = PVR_TEXTURE_STATE_SAMPLE,
+      .extent = { .width = PVR_NULL_TEX_SIZE,
+                  .height = PVR_NULL_TEX_SIZE,
+                  .depth = 1 },
+      .mip_levels = 1,
+      .sample_count = 1,
+      .stride = PVR_NULL_TEX_SIZE,
+      .swizzle = { PIPE_SWIZZLE_X,
+                   PIPE_SWIZZLE_Y,
+                   PIPE_SWIZZLE_Z,
+                   PIPE_SWIZZLE_W },
+      .addr = device->null_tex_bo->vma->dev_addr,
+   };
+
+   result =
+      pvr_arch_pack_tex_state(device, &tex_info, &device->null_image_state);
+   if (result != VK_SUCCESS) {
+      pvr_bo_free(device, device->null_tex_bo);
+      device->null_tex_bo = NULL;
+   }
+
+   return result;
+}
+
 static void pvr_device_finish_compute_idfwdf_state(struct pvr_device *device)
 {
+   if (device->null_tex_bo)
+      pvr_bo_free(device, device->null_tex_bo);
+
    pvr_bo_suballoc_free(device->idfwdf_state.pds.pvr_bo);
    pvr_bo_suballoc_free(device->idfwdf_state.sw_compute_barrier_pds.pvr_bo);
    pvr_bo_free(device, device->idfwdf_state.shareds_bo);
@@ -905,6 +957,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_pvr_destroy_compute_query_programs;
 
+   result = pvr_device_init_null_tex_state(device);
+   if (result != VK_SUCCESS)
+      goto err_pvr_finish_compute_idfwdf;
+
    result = pvr_device_init_graphics_static_clear_state(device);
    if (result != VK_SUCCESS)
       goto err_pvr_finish_compute_idfwdf;
@@ -952,6 +1008,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    list_inithead(&device->render_states);
+   simple_mtx_init(&device->rt_cache_mtx, mtx_plain);
 
    *pDevice = pvr_device_to_handle(device);
 
@@ -1046,6 +1103,12 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    }
    simple_mtx_unlock(&device->rs_mtx);
    simple_mtx_destroy(&device->rs_mtx);
+
+   for (uint32_t i = 0; i < PVR_RT_CACHE_SIZE && device->rt_cache[i]; i++) {
+      pvr_render_targets_fini(&device->rt_cache[i]->render_target, 1);
+      vk_free(&device->vk.alloc, device->rt_cache[i]);
+   }
+   simple_mtx_destroy(&device->rt_cache_mtx);
 
    pvr_device_dummy_rt_finish(device);
    pvr_arch_border_color_table_finish(device);

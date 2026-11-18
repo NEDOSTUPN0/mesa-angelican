@@ -27,57 +27,55 @@
 
 #include "vk_log.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 #include "fw-api/pvr_rogue_fwif.h"
+#include "fw-api/pvr_rogue_fwif_ddk111.h"
 
 #include "pvr_csb.h"
 #include "pvr_device_info.h"
 #include "pvr_srv.h"
 #include "pvr_srv_bridge.h"
 
+/* XCLIPSE: DDK 1.11 command (fw-api/pvr_rogue_fwif_ddk111.h). The context state base is in the
+ * context switch registers given at context creation, and the GE8320 has none of the optional
+ * registers below, so they are only skipped. */
 static uint32_t
-pvr_srv_compute_cmd_stream_load(struct rogue_fwif_cmd_compute *const cmd,
+pvr_srv_compute_cmd_stream_load(struct ddk113_fwif_cmd_compute *const cmd,
                                 const uint8_t *const stream,
                                 const uint32_t stream_len,
                                 const struct pvr_device_info *const dev_info)
 {
    const uint32_t *stream_ptr = (const uint32_t *)stream;
-   struct rogue_fwif_cdm_regs *const regs = &cmd->regs;
+   struct ddk113_fwif_cdm_regs *const regs = &cmd->regs;
    uint32_t main_stream_len =
       pvr_csb_unpack((uint64_t *)stream_ptr, KMD_STREAM_HDR).length;
 
    stream_ptr += pvr_cmd_length(KMD_STREAM_HDR);
 
-   regs->tpu_border_colour_table = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->tpu_border_colour_table, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_TPU_BORDER_COLOUR_TABLE_CDM);
 
-   regs->cdm_ctrl_stream_base = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->cdm_ctrl_stream_base, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_CDM_CTRL_STREAM_BASE);
 
-   regs->cdm_context_state_base_addr = *(const uint64_t *)stream_ptr;
    stream_ptr += pvr_cmd_length(CR_CDM_CONTEXT_STATE_BASE);
 
    regs->cdm_resume_pds1 = *stream_ptr;
    stream_ptr += pvr_cmd_length(CR_CDM_CONTEXT_PDS1);
 
-   if (PVR_HAS_FEATURE(dev_info, compute_morton_capable)) {
-      regs->cdm_item = *stream_ptr;
+   if (PVR_HAS_FEATURE(dev_info, compute_morton_capable))
       stream_ptr += pvr_cmd_length(CR_CDM_ITEM);
-   }
 
-   if (PVR_HAS_FEATURE(dev_info, cluster_grouping)) {
-      regs->compute_cluster = *stream_ptr;
+   if (PVR_HAS_FEATURE(dev_info, cluster_grouping))
       stream_ptr += pvr_cmd_length(CR_COMPUTE_CLUSTER);
-   }
 
-   if (PVR_HAS_FEATURE(dev_info, tpu_dm_global_registers)) {
-      regs->tpu_tag_cdm_ctrl = *stream_ptr;
+   if (PVR_HAS_FEATURE(dev_info, tpu_dm_global_registers))
       stream_ptr++;
-   }
 
-   if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support)) {
-      cmd->execute_count = *stream_ptr;
+   if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support))
       stream_ptr++;
-   }
 
    assert((const uint8_t *)stream_ptr - stream <= stream_len);
    assert((const uint8_t *)stream_ptr - stream == main_stream_len);
@@ -86,7 +84,7 @@ pvr_srv_compute_cmd_stream_load(struct rogue_fwif_cmd_compute *const cmd,
 }
 
 static void pvr_srv_compute_cmd_ext_stream_load(
-   struct rogue_fwif_cmd_compute *const cmd,
+   struct ddk113_fwif_cmd_compute *const cmd,
    const uint8_t *const stream,
    const uint32_t stream_len,
    const uint32_t ext_stream_offset,
@@ -94,7 +92,7 @@ static void pvr_srv_compute_cmd_ext_stream_load(
 {
    const uint32_t *ext_stream_ptr =
       (const uint32_t *)((uint8_t *)stream + ext_stream_offset);
-   struct rogue_fwif_cdm_regs *const regs = &cmd->regs;
+   struct ddk113_fwif_cdm_regs *const regs = &cmd->regs;
 
    struct ROGUE_KMD_STREAM_EXTHDR_COMPUTE0 header0;
 
@@ -112,14 +110,14 @@ static void pvr_srv_compute_cmd_ext_stream_load(
 
 static void
 srv_compute_cmd_init(const struct pvr_winsys_compute_submit_info *submit_info,
-                     struct rogue_fwif_cmd_compute *cmd,
+                     struct ddk113_fwif_cmd_compute *cmd,
+                     const struct pvr_srv_winsys *srv_ws,
                      const struct pvr_device_info *const dev_info)
 {
    uint32_t ext_stream_offset;
 
    memset(cmd, 0, sizeof(*cmd));
 
-   cmd->cmn.frame_num = submit_info->frame_num;
 
    ext_stream_offset =
       pvr_srv_compute_cmd_stream_load(cmd,
@@ -135,11 +133,16 @@ srv_compute_cmd_init(const struct pvr_winsys_compute_submit_info *submit_info,
                                           dev_info);
    }
 
-   if (submit_info->flags.prevent_all_overlap)
-      cmd->flags |= ROGUE_FWIF_COMPUTE_FLAG_PREVENT_ALL_OVERLAP;
+   /* Experiment knobs while the 1.13 layout is being verified. */
+   const char *tail = getenv("PVR_CDM_TAIL");
+   if (tail)
+      cmd->tail = strtoul(tail, NULL, 0);
 
-   if (submit_info->flags.use_single_core)
-      cmd->flags |= ROGUE_FWIF_COMPUTE_FLAG_SINGLE_CORE;
+   if (getenv("PVR_CDM_DUMP")) {
+      const uint32_t *w = (const uint32_t *)cmd;
+      for (unsigned i = 0; i < sizeof(*cmd) / 4; i++)
+         fprintf(stderr, "cdm cmd[%02x] %08x\n", i * 4, w[i]);
+   }
 }
 
 VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
@@ -151,13 +154,13 @@ VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
    const struct pvr_srv_winsys_compute_ctx *srv_ctx =
       to_pvr_srv_winsys_compute_ctx(ctx);
    const struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ctx->ws);
-   struct rogue_fwif_cmd_compute compute_cmd;
+   struct ddk113_fwif_cmd_compute compute_cmd;
    struct pvr_srv_sync *srv_signal_sync;
    VkResult result;
    int in_fd = -1;
    int fence;
 
-   srv_compute_cmd_init(submit_info, &compute_cmd, dev_info);
+   srv_compute_cmd_init(submit_info, &compute_cmd, srv_ws, dev_info);
 
    if (submit_info->wait) {
       struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);

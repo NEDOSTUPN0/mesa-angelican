@@ -54,6 +54,15 @@ void pco_encode_ir(pco_ctx *ctx, pco_shader *shader);
 pco_data *pco_shader_data(pco_shader *shader);
 
 unsigned pco_shader_binary_size(pco_shader *shader);
+
+bool pco_shader_override_binary(pco_shader *shader, const char *path);
+
+pco_shader *pco_shader_from_binary(pco_ctx *ctx,
+                                   mesa_shader_stage stage,
+                                   const pco_data *data,
+                                   const void *binary,
+                                   unsigned binary_size,
+                                   void *mem_ctx);
 const void *pco_shader_binary_data(pco_shader *shader);
 
 void pco_validate_shader(pco_shader *shader, const char *when);

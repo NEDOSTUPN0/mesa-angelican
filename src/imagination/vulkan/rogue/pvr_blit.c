@@ -1169,30 +1169,54 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                  src_format,
                                  region->imageSubresource.aspectMask);
 
+      /* An odd row pitch needs the PBE double stride clip blit, whose FAST_2D
+       * control stream faults the IPF on the DDK 1.11 firmware. Write such
+       * buffers one row at a time instead; a single row takes any stride.
+       */
+      const bool split_rows = (dst_surface.stride & 1U) &&
+                              dst_rect.extent.height > 1U &&
+                              !util_format_is_compressed(pformat);
+      const uint32_t rows = split_rows ? dst_rect.extent.height : 1U;
+      const uint32_t row_size =
+         dst_surface.stride * vk_format_get_blocksize(dst_format);
+
       for (uint32_t j = region->imageOffset.z; j < max_depth_slice; j++) {
-         struct pvr_transfer_cmd *transfer_cmd;
-         VkResult result;
+         for (uint32_t r = 0; r < rows; r++) {
+            struct pvr_transfer_cmd *transfer_cmd;
+            struct pvr_transfer_cmd_surface row_dst = dst_surface;
+            VkRect2D row_src_rect = src_rect;
+            VkRect2D row_dst_rect = dst_rect;
+            VkResult result;
 
-         /* TODO: See if we can allocate all the transfer cmds in one go. */
-         transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
-         if (!transfer_cmd)
-            return vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+            if (split_rows) {
+               row_dst.dev_addr.addr += r * row_size;
+               row_dst.height = 1U;
+               row_src_rect.offset.y += r;
+               row_src_rect.extent.height = 1U;
+               row_dst_rect.extent.height = 1U;
+            }
 
-         transfer_cmd->sources[0].mappings[0].src_rect = src_rect;
-         transfer_cmd->sources[0].mappings[0].dst_rect = dst_rect;
-         transfer_cmd->sources[0].mapping_count++;
+            /* TODO: See if we can allocate all the transfer cmds in one go. */
+            transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+            if (!transfer_cmd)
+               return vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-         transfer_cmd->sources[0].surface = src_surface;
-         transfer_cmd->source_count = 1;
+            transfer_cmd->sources[0].mappings[0].src_rect = row_src_rect;
+            transfer_cmd->sources[0].mappings[0].dst_rect = row_dst_rect;
+            transfer_cmd->sources[0].mapping_count++;
 
-         transfer_cmd->dst = dst_surface;
-         transfer_cmd->scissor = dst_rect;
+            transfer_cmd->sources[0].surface = src_surface;
+            transfer_cmd->source_count = 1;
 
-         result =
-            pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
-         if (result != VK_SUCCESS) {
-            vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
-            return result;
+            transfer_cmd->dst = row_dst;
+            transfer_cmd->scissor = row_dst_rect;
+
+            result =
+               pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
+            if (result != VK_SUCCESS) {
+               vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+               return result;
+            }
          }
 
          dst_surface.dev_addr.addr += buffer_slice_size;
@@ -1443,7 +1467,8 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
       const VkDeviceSize remaining_size = size - offset;
       struct pvr_transfer_cmd *transfer_cmd;
       uint32_t src_align = (src_addr.addr + offset + src_offset) & 0xF;
-      uint32_t dst_align = (dst_addr.addr + offset + src_offset) & 0xF;
+      uint32_t dst_align = (dst_addr.addr + offset + dst_offset) & 0xF;
+      bool byte_rows = false;
       uint32_t texel_width;
       VkDeviceSize texels;
       VkFormat vk_format;
@@ -1459,20 +1484,37 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
          /* Only if address is 128bpp aligned */
          vk_format = VK_FORMAT_R32G32B32A32_UINT;
          texel_width = 16U;
-      } else if (remaining_size >= 4U) {
+      } else if (remaining_size >= 4U && (src_align % 4U) == 0 &&
+                 (dst_align % 4U) == 0) {
+         /* XCLIPSE: an address that is not a multiple of the texel size cannot be unwound, and
+          * the texel extend fallback widens the rect past the ISP vertex range of cores without
+          * screen_size8K (6144 with the SIPF bias), so the submit fails. Copy bytes instead,
+          * and check the destination's own alignment, not the source's.
+          */
          vk_format = VK_FORMAT_R32_UINT;
          texel_width = 4U;
       } else {
          vk_format = VK_FORMAT_R8_UINT;
          texel_width = 1U;
+         byte_rows = true;
       }
 
       texels = remaining_size / texel_width;
 
-      /* Try to do max-width rects, fall back to a 1-height rect for the
-       * remainder.
+      /* XCLIPSE: an unaligned multi-row byte copy is split into several rect mappings by the
+       * texel unwind, and those go through the clip blit, which locks up the 1.11 firmware and
+       * copies the wrong bytes. Copy one row at a time instead. When both sides are equally
+       * misaligned, stop at the next 4-byte boundary so the rest takes the 32-bit path.
        */
-      if (texels > PVR_MAX_TRANSFER_SIZE_IN_TEXELS) {
+      if (byte_rows) {
+         uint32_t max_width = PVR_MAX_TRANSFER_SIZE_IN_TEXELS;
+
+         if (((src_align ^ dst_align) & 3U) == 0U)
+            max_width = 4U - (src_align & 3U);
+
+         width = MIN2(texels, max_width);
+         height = 1;
+      } else if (texels > PVR_MAX_TRANSFER_SIZE_IN_TEXELS) {
          width = PVR_MAX_TRANSFER_SIZE_IN_TEXELS;
          height = texels / PVR_MAX_TRANSFER_SIZE_IN_TEXELS;
          height = MIN2(height, PVR_MAX_TRANSFER_SIZE_IN_TEXELS);

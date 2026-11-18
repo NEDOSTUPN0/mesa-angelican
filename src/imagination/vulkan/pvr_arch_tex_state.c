@@ -253,13 +253,6 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
          if (vk_format_is_alpha_on_msb(info->format))
             word1.alpha_msb = true;
 
-         if (!PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup) &&
-             !PVR_HAS_FEATURE(dev_info, tpu_image_state_v2)) {
-            if (info->flags & PVR_TEXFLAGS_INDEX_LOOKUP ||
-                info->flags & PVR_TEXFLAGS_BUFFER)
-               word1.index_lookup = true;
-         }
-
          if (info->flags & PVR_TEXFLAGS_BUFFER)
             word1.mipmaps_present = false;
 
@@ -292,13 +285,10 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
 
          word1.texaddr = PVR_DEV_ADDR_OFFSET(info->addr, info->offset);
 
-         if (!PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup) &&
-             !PVR_HAS_FEATURE(dev_info, tpu_image_state_v2)) {
-            if (info->flags & PVR_TEXFLAGS_INDEX_LOOKUP ||
-                info->flags & PVR_TEXFLAGS_BUFFER)
-               word1.index_lookup = true;
-         }
-
+         /* XCLIPSE: index_lookup is never set, see write_storage_image() in
+          * pvr_arch_descriptor_set.c: PCO only emits float coords on cores
+          * without extended integer lookup.
+          */
          if (info->flags & PVR_TEXFLAGS_BUFFER)
             word1.mipmaps_present = false;
 

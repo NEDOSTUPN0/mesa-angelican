@@ -18,6 +18,7 @@
 #include "nir_xfb_info.h"
 #include "pvr_iface.h"
 #include "pco.h"
+#include <stdlib.h>
 #include "pco_builder.h"
 #include "pco_internal.h"
 #include "util/macros.h"
@@ -308,6 +309,76 @@ static inline bool is_processed(nir_intrinsic_instr *intr)
    return nir_alu_type_get_base_type(type) == nir_type_invalid;
 }
 
+/**
+ * \brief Matches colour = smp(...).rgba * (r, g, b, a) for the F16SOP
+ * multiply-convert. Returns the smp intrinsic and the four factors.
+ */
+static nir_intrinsic_instr *match_sop_texmul(nir_def *input,
+                                             nir_scalar factors[4])
+{
+   static int disabled = -1;
+   if (disabled < 0)
+      disabled = !!getenv("PCO_NO_SOP_TEXMUL");
+   if (disabled)
+      return NULL;
+
+   nir_intrinsic_instr *smp = NULL;
+   nir_instr *fmuls[4];
+
+   for (unsigned c = 0; c < 4; ++c) {
+      nir_scalar s = nir_scalar_resolved(input, c);
+      if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul)
+         return NULL;
+
+      nir_alu_instr *alu = nir_def_as_alu(s.def);
+
+      bool found = false;
+      for (unsigned k = 0; k < 2 && !found; ++k) {
+         nir_scalar t = nir_scalar_chase_alu_src(s, k);
+         if (t.comp != c || !nir_scalar_is_intrinsic(t) ||
+             nir_scalar_intrinsic_op(t) != nir_intrinsic_smp_pco)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_def_as_intrinsic(t.def);
+         if (smp && smp != intr)
+            return NULL;
+
+         smp = intr;
+         factors[c] = nir_scalar_chase_alu_src(s, !k);
+         if (factors[c].def->bit_size != 32)
+            return NULL;
+         found = true;
+      }
+
+      if (!found)
+         return NULL;
+
+      fmuls[c] = &alu->instr;
+   }
+
+   if (smp->def.num_components != 4 || smp->def.bit_size != 32)
+      return NULL;
+
+   pco_smp_flags flags = { ._ = nir_intrinsic_smp_flags_pco(smp) };
+   if (flags.integer || flags.wrt || flags.f16)
+      return NULL;
+
+   /* The smp result must not be used by anything but the multiplies. */
+   nir_foreach_use_including_if (use, &smp->def) {
+      if (nir_src_is_if(use))
+         return NULL;
+
+      nir_instr *parent = nir_src_use_instr(use);
+      bool is_fmul = false;
+      for (unsigned c = 0; c < 4; ++c)
+         is_fmul |= parent == fmuls[c];
+      if (!is_fmul)
+         return NULL;
+   }
+
+   return smp;
+}
+
 static bool lower_pfo_store(nir_builder *b,
                             nir_intrinsic_instr *intr,
                             struct pfo_state *state)
@@ -340,6 +411,44 @@ static bool lower_pfo_store(nir_builder *b,
    }
 
    format = to_pbe_format(b, format, &input);
+
+   if (location == FRAG_RESULT_DATA0 &&
+       state->fs->sop_blend != PCO_SOP_BLEND_NONE) {
+      assert(format == PIPE_FORMAT_R8G8B8A8_UNORM);
+
+      nir_scalar factors[4];
+      nir_intrinsic_instr *smp = match_sop_texmul(input, factors);
+      if (smp) {
+         pco_smp_flags flags = { ._ = nir_intrinsic_smp_flags_pco(smp) };
+         flags.f16 = true;
+         nir_intrinsic_set_smp_flags_pco(smp, flags._);
+
+         nir_def *f[4];
+         for (unsigned c = 0; c < 4; ++c)
+            f[c] = nir_mov_scalar(b, factors[c]);
+
+         nir_sop_blend_texmul_pco(b,
+                                  &smp->def,
+                                  f[0],
+                                  f[1],
+                                  f[2],
+                                  f[3],
+                                  .base = state->fs->sop_blend,
+                                  .io_semantics = io_semantics);
+         nir_instr_remove(&intr->instr);
+         return true;
+      }
+
+      /* No fsat: the F16SOP conversion saturates its inputs to [0, 1]
+       * (verified with tools/pvr/clamptest.c).
+       */
+      nir_sop_blend_pco(b,
+                        input,
+                        .base = state->fs->sop_blend,
+                        .io_semantics = io_semantics);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
 
    nir_alu_type src_type = nir_intrinsic_src_type(intr);
    nir_def *output = pack_to_format(b, input, src_type, format);
@@ -499,11 +608,14 @@ static bool lower_sample_mask_out(nir_builder *b, nir_intrinsic_instr *intr, UNU
    return true;
 }
 
-bool pco_nir_lower_sample_mask_out(nir_shader *shader)
+bool pco_nir_lower_sample_mask_out(nir_shader *shader, bool add_check)
 {
    bool progress = nir_shader_intrinsics_pass(shader, lower_sample_mask_out, nir_metadata_control_flow, NULL);
    if (progress)
       return true;
+
+   if (!add_check)
+      return false;
 
    /* If the sample check isn't present, then add one ourselves. */
    nir_builder b = nir_builder_at(
@@ -512,6 +624,30 @@ bool pco_nir_lower_sample_mask_out(nir_shader *shader)
    insert_sample_check(&b, NULL);
 
    return true;
+}
+
+static bool shader_may_kill_fragments(nir_shader *shader)
+{
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return false;
 }
 
 static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
@@ -553,7 +689,12 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
 
    nir_def *undef = nir_undef(b, 1, 32);
 
-   nir_def *discard_cond = nir_is_helper_invocation(b, 1);
+   /* Only shaders that can kill fragments need the ISP discard feedback: it
+    * makes the pipeline punch-through (no HSR, the ISP waits for every
+    * fragment), which is several times slower on Rogue.
+    */
+   bool may_discard = shader_may_kill_fragments(shader);
+   nir_def *discard_cond = may_discard ? nir_is_helper_invocation(b, 1) : NULL;
 
    /* Drop depth writes and discard cond if early fragment tests. */
    if (shader->info.fs.early_fragment_tests) {
@@ -814,7 +955,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    /* TODO: instead of doing multiple passes, probably better to just cache all
     * the stores
     */
-   if (!shader->info.internal) {
+   if (!shader->info.internal && !fs->skip.alpha_to_one) {
       progress |= nir_shader_intrinsics_pass(shader,
                                              lower_alpha_to_one,
                                              nir_metadata_control_flow,

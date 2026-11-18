@@ -35,10 +35,14 @@
    MemAlloc flags
  *******************************************/
 
-/* TODO: remove unused and redundant flags */
+/* Services DDK 1.13 layout (include/pvrsrv_memallocflags.h and rgx_memallocflags.h of
+ * 1.13ED5776728, non-validation build): 32-bit flags, bit positions between 1.11 and 1.17,
+ * cache modes as in 1.17 (write-combine is 0, uncached is 1). The device flag offset is 26
+ * while the mask covers bits 24..27, exactly as in the kernel header. The 1.17-only flags
+ * (validation buffers, physical heap hint) are 0 here. */
 #define PVR_SRV_MEMALLOCFLAG_DEVICE_FLAGS_OFFSET 26U
 #define PVR_SRV_MEMALLOCFLAG_DEVICE_FLAGS_MASK \
-   (0x3ULL << PVR_SRV_MEMALLOCFLAG_DEVICE_FLAGS_OFFSET)
+   (0xfULL << PVR_SRV_MEMALLOCFLAG_DEVICE_FLAGS_OFFSET)
 #define PVR_SRV_MEMALLOCFLAG_CPU_CACHE_CLEAN BITFIELD_BIT(19U)
 #define PVR_SRV_MEMALLOCFLAG_KERNEL_CPU_MAPPABLE BITFIELD_BIT(14U)
 #define PVR_SRV_MEMALLOCFLAG_ZERO_ON_ALLOC BITFIELD_BIT(31U)
@@ -61,12 +65,12 @@
 #define PVR_SRV_MEMALLOCFLAG_NO_OSPAGES_ON_ALLOC BITFIELD_BIT(15U)
 #define PVR_SRV_MEMALLOCFLAG_SPARSE_NO_DUMMY_BACKING BITFIELD_BIT(18U)
 #define PVR_SRV_MEMALLOCFLAG_SPARSE_ZERO_BACKING BITFIELD_BIT(20U)
-#define PVR_SRV_MEMALLOCFLAG_FW_ALLOC_OSID_MASK (7ULL << 23U)
-#define PVR_SRV_MEMALLOCFLAG_VAL_SECURE_BUFFER BITFIELD64_BIT(34U)
-#define PVR_SRV_MEMALLOCFLAG_VAL_SHARED_BUFFER BITFIELD64_BIT(35U)
+#define PVR_SRV_MEMALLOCFLAG_FW_ALLOC_OSID_MASK 0ULL
+#define PVR_SRV_MEMALLOCFLAG_VAL_SECURE_BUFFER 0ULL
+#define PVR_SRV_MEMALLOCFLAG_VAL_SHARED_BUFFER 0ULL
 #define PVR_SRV_PHYS_HEAP_HINT_SHIFT (60U)
-#define PVR_SRV_PHYS_HEAP_HINT_MASK (0xFULL << PVR_SRV_PHYS_HEAP_HINT_SHIFT)
-#define PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED BITFIELD_BIT(8U)
+#define PVR_SRV_PHYS_HEAP_HINT_MASK 0ULL
+#define PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED (1ULL << 8U)
 #define PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT (3ULL << 8U)
 #define PVR_SRV_MEMALLOCFLAG_CPU_UNCACHED_WC (0ULL << 11U)
 #define PVR_SRV_MEMALLOCFLAG_GPU_READ_PERMITTED BITFIELD_BIT(2U)
@@ -106,7 +110,7 @@
     PVR_SRV_MEMALLOCFLAG_GPU_WRITE_PERMITTED)
 
 /* Device specific MMU flags. */
-/*!< Memory that only the PM and Firmware can access */
+/*!< Memory that only the PM and Firmware can access (1.13: PMMETA_PROTECT) */
 #define PM_FW_PROTECT BITFIELD_BIT(0U)
 
 /* Helper macro for setting device specific MMU flags. */
@@ -126,6 +130,13 @@ struct pvr_srv_winsys_bo {
    bool is_display_buffer;
    uint32_t handle;
    uint64_t flags;
+
+   /* dma-buf this bo was imported from. pvrsrvkm's own dma-bufs cannot be
+    * attached by other drivers, so exports of imported memory hand out the
+    * original buffer instead.
+    */
+   bool has_dmabuf_fd;
+   int dmabuf_fd;
 };
 
 struct pvr_srv_winsys_vma {

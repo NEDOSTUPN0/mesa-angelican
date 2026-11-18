@@ -10,12 +10,17 @@
  * \brief NIR-specific functions.
  */
 
+#include <stdlib.h>
 #include "nir/nir_builder.h"
 #include "nir/nir_lower_blend.h"
 #include "nir/nir_xfb_info.h"
 #include "pco.h"
 #include "pco_internal.h"
 #include "pvr_limits.h"
+#include "util/format/u_format.h"
+#include "util/u_debug.h"
+
+#include <string.h>
 
 #include <stdio.h>
 
@@ -288,6 +293,7 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
 
    data->fs.uses.fbfetch = nir->info.fs.uses_fbfetch_output;
    data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
+   data->fs.uses.fbfetch |= data->fs.sop_blend != PCO_SOP_BLEND_NONE;
 
    data->fs.uses.sample_shading |= nir->info.fs.uses_sample_shading;
    data->fs.uses.sample_shading |= data->fs.uses.sample_locations;
@@ -450,7 +456,220 @@ static inline bool is_inline_ubo(unsigned desc_set,
    assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
 
    const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
-   return binding_data->is_inline_ubo;
+   return binding_data->is_inline_ubo || binding_data->promoted.count;
+}
+
+#define PCO_PROMOTE_UBO_MAX_DWORDS 128U
+
+/**
+ * \brief Resolves the descriptor set, binding and array element of a UBO
+ * access, before (vulkan_resource_index) or after (packed constant)
+ * pco_nir_lower_vk.
+ *
+ * \return False if the binding or the element is not constant.
+ */
+static bool resolve_ubo_binding(const nir_intrinsic_instr *intr,
+                                unsigned *desc_set,
+                                unsigned *binding)
+{
+   nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
+
+   if (nir_scalar_is_const(scalar)) {
+      pco_unpack_desc(nir_scalar_as_uint(scalar), desc_set, binding);
+      return nir_src_is_const(intr->src[0]) &&
+             nir_src_comp_as_uint(intr->src[0], 1) == 0;
+   }
+
+   nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
+   if (!load_vk_desc ||
+       load_vk_desc->intrinsic != nir_intrinsic_load_vulkan_descriptor)
+      return false;
+
+   nir_intrinsic_instr *vk_res_idx = nir_src_as_intrinsic(load_vk_desc->src[0]);
+   if (!vk_res_idx ||
+       vk_res_idx->intrinsic != nir_intrinsic_vulkan_resource_index)
+      return false;
+
+   *desc_set = nir_intrinsic_desc_set(vk_res_idx);
+   *binding = nir_intrinsic_binding(vk_res_idx);
+
+   return nir_src_is_const(vk_res_idx->src[0]) &&
+          nir_src_as_uint(vk_res_idx->src[0]) == 0;
+}
+
+bool pco_nir_ubo_is_promoted(const pco_common_data *common,
+                             const nir_intrinsic_instr *intr)
+{
+   unsigned desc_set;
+   unsigned binding;
+
+   if (!common->promoted_ubo_count)
+      return false;
+
+   if (!resolve_ubo_binding(intr, &desc_set, &binding))
+      return false;
+
+   if (desc_set >= ARRAY_SIZE(common->desc_sets))
+      return false;
+
+   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+   return desc_set_data->bindings && binding < desc_set_data->binding_count &&
+          desc_set_data->bindings[binding].promoted.count;
+}
+
+/**
+ * \brief Promotes small UBOs that are only read at constant offsets to
+ * shared registers.
+ *
+ * The PDS descriptor program DMAs [0, end) of such a UBO into the shared
+ * registers on every task, so the shader no longer loads every value from
+ * memory per instance (zink keeps all GL uniforms in UBO 0). Runs before the
+ * robust access and null descriptor lowering, which then skip promoted UBOs:
+ * the DMA covers every access and a null descriptor DMAs zeros. Analysis only:
+ * pco_nir_lower_io and trans_load_buffer treat promoted UBOs like inline
+ * uniform blocks. PCO_NO_UBO_PROMOTE=1 disables it, PCO_UBO_LOG=1 logs.
+ *
+ * \param[in] nir NIR shader.
+ * \param[in,out] data Shader data.
+ */
+static void pco_nir_promote_ubos(nir_shader *nir, pco_data *data)
+{
+   static int disabled = -1;
+   if (disabled < 0)
+      disabled = getenv("PCO_NO_UBO_PROMOTE") != NULL;
+   if (disabled)
+      return;
+
+   const bool log = getenv("PCO_UBO_LOG") != NULL;
+   pco_common_data *common = &data->common;
+   struct {
+      unsigned desc_set;
+      unsigned binding;
+      unsigned end;
+      bool bad;
+   } cand[16];
+   unsigned num_cand = 0;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo &&
+                intr->intrinsic != nir_intrinsic_get_ubo_size)
+               continue;
+
+            unsigned desc_set;
+            unsigned binding;
+            bool const_binding = resolve_ubo_binding(intr, &desc_set, &binding);
+            if (!const_binding) {
+               nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
+               if (!nir_scalar_is_const(scalar) &&
+                   !nir_scalar_as_intrinsic(scalar)) {
+                  if (log)
+                     fprintf(stderr, "pco ubo promote: unknown binding\n");
+                  return;
+               }
+            }
+
+            unsigned c;
+            for (c = 0; c < num_cand; ++c) {
+               if (cand[c].desc_set == desc_set && cand[c].binding == binding)
+                  break;
+            }
+
+            if (c == num_cand) {
+               if (num_cand == ARRAY_SIZE(cand))
+                  return;
+
+               cand[num_cand].desc_set = desc_set;
+               cand[num_cand].binding = binding;
+               cand[num_cand].end = 0;
+               cand[num_cand].bad = false;
+               ++num_cand;
+            }
+
+            if (!const_binding) {
+               cand[c].bad = true;
+               continue;
+            }
+
+            /* get_ubo_size reads the descriptor, which stays in the shared
+             * registers.
+             */
+            if (intr->intrinsic == nir_intrinsic_get_ubo_size)
+               continue;
+
+            unsigned end = 0;
+            if (nir_src_is_const(intr->src[1])) {
+               end = nir_src_as_uint(intr->src[1]) +
+                     intr->def.num_components * (intr->def.bit_size / 8);
+            } else if (nir_intrinsic_range(intr) != ~0U) {
+               end = nir_intrinsic_range_base(intr) + nir_intrinsic_range(intr);
+            }
+
+            if (!end || intr->def.bit_size != 32) {
+               if (log) {
+                  fprintf(stderr, "pco ubo promote: bad load ");
+                  nir_print_instr(&intr->instr, stderr);
+                  fprintf(stderr, "\n");
+               }
+               cand[c].bad = true;
+               continue;
+            }
+
+            cand[c].end = MAX2(cand[c].end, end);
+         }
+      }
+   }
+
+   for (unsigned c = 0; c < num_cand; ++c) {
+      const char *why = NULL;
+      pco_binding_data *binding_data = NULL;
+
+      if (cand[c].bad || !cand[c].end) {
+         why = "non-constant access";
+      } else if (cand[c].desc_set >= ARRAY_SIZE(common->desc_sets) ||
+                 !common->desc_sets[cand[c].desc_set].bindings ||
+                 cand[c].binding >=
+                    common->desc_sets[cand[c].desc_set].binding_count) {
+         why = "no binding data";
+      } else {
+         binding_data =
+            &common->desc_sets[cand[c].desc_set].bindings[cand[c].binding];
+         if (binding_data->is_inline_ubo || binding_data->is_dyn_buf ||
+             binding_data->promoted.count)
+            why = "inline/dynamic/array";
+         else if (DIV_ROUND_UP(cand[c].end, 4) > PCO_PROMOTE_UBO_MAX_DWORDS)
+            why = "too large";
+         else if (common->promoted_ubo_count ==
+                  ARRAY_SIZE(common->promoted_ubos))
+            why = "too many";
+      }
+
+      if (log) {
+         fprintf(stderr, "pco ubo promote %s: set %u binding %u bytes %u: %s\n",
+                 _mesa_shader_stage_to_abbrev(nir->info.stage), cand[c].desc_set,
+                 cand[c].binding, cand[c].end, why ? why : "promoted");
+      }
+
+      if (why)
+         continue;
+
+      unsigned dwords = DIV_ROUND_UP(cand[c].end, 4);
+      binding_data->promoted = (pco_range){
+         .start = common->shareds,
+         .count = dwords,
+      };
+      common->shareds += dwords;
+
+      unsigned p = common->promoted_ubo_count++;
+      common->promoted_ubos[p].desc_set = cand[c].desc_set;
+      common->promoted_ubos[p].binding = cand[c].binding;
+      common->promoted_ubos[p].range = binding_data->promoted;
+   }
 }
 
 static bool should_vectorize_mem_cb(unsigned align_mul,
@@ -916,6 +1135,123 @@ static inline bool should_spill_shmem(const pco_ctx *ctx, unsigned shared_size)
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
+/**
+ * \brief Picks an F16SOP blend mode for RT0, or PCO_SOP_BLEND_NONE.
+ *
+ * The F16SOP path replaces nir_lower_blend's unpack/blend/pack sequence with
+ * two instruction groups (convert + blend into the pixel output). Only simple
+ * shaders qualify: a single RGBA8 colour output written once at the end, no
+ * fragment kills, no multisampling.
+ */
+static enum pco_sop_blend sop_blend_mode(nir_shader *nir, const pco_fs_data *fs)
+{
+#define SOP_FAIL(n)                                                    \
+   do {                                                                \
+      if (debug_get_bool_option("PCO_SOP_DEBUG", false))               \
+         fprintf(stderr, "sop: rejected at %d\n", n);                  \
+      return PCO_SOP_BLEND_NONE;                                       \
+   } while (0)
+
+   static int disabled = -1;
+   if (disabled < 0)
+      disabled = debug_get_bool_option("PCO_NO_SOP_BLEND", false);
+   if (disabled)
+      SOP_FAIL(0);
+
+   const nir_lower_blend_options *opts = &fs->blend_opts;
+   const nir_lower_blend_rt *rt = &opts->rt[0];
+
+   if (debug_get_bool_option("PCO_SOP_DEBUG", false))
+      fprintf(stderr,
+              "sop: internal %d logicop %d adv %d mask %x samples %u tb %x "
+              "fmt %s/%s rgb %d %d %d a %d %d %d\n",
+              nir->info.internal, opts->logicop_enable, rt->advanced_blend,
+              rt->colormask, fs->rasterization_samples,
+              fs->output_tile_buffers, util_format_short_name(rt->format),
+              util_format_short_name(fs->output_formats[FRAG_RESULT_DATA0]),
+              rt->rgb.func,
+              rt->rgb.src_factor, rt->rgb.dst_factor, rt->alpha.func,
+              rt->alpha.src_factor, rt->alpha.dst_factor);
+
+   if (nir->info.internal || opts->logicop_enable || rt->advanced_blend ||
+       rt->colormask != 0xf || fs->rasterization_samples > 1 ||
+       (fs->output_tile_buffers & BITFIELD_BIT(0)))
+      SOP_FAIL(1);
+
+   enum pipe_format format = fs->output_formats[FRAG_RESULT_DATA0];
+   if (format != PIPE_FORMAT_R8G8B8A8_UNORM &&
+       format != PIPE_FORMAT_B8G8R8A8_UNORM)
+      SOP_FAIL(2);
+
+   const nir_lower_blend_channel premul_over = {
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+   };
+   if (memcmp(&rt->rgb, &premul_over, sizeof(premul_over)) ||
+       memcmp(&rt->alpha, &premul_over, sizeof(premul_over)))
+      SOP_FAIL(3);
+
+   for (unsigned u = 1; u < ARRAY_SIZE(fs->output_formats) - FRAG_RESULT_DATA0;
+        ++u) {
+      if (fs->output_formats[FRAG_RESULT_DATA0 + u] != PIPE_FORMAT_NONE)
+         SOP_FAIL(4);
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_block *last_block = nir_impl_last_block(impl);
+   unsigned color_stores = 0;
+   bool last_block_store = false;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+         case nir_intrinsic_terminate:
+         case nir_intrinsic_terminate_if:
+         case nir_intrinsic_load_output:
+            SOP_FAIL(5);
+
+         case nir_intrinsic_store_output: {
+            nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            if (sem.location != FRAG_RESULT_DATA0) {
+               /* Stores to unused render targets are dropped later. */
+               if (sem.location > FRAG_RESULT_DATA0 &&
+                   fs->output_formats[sem.location] == PIPE_FORMAT_NONE)
+                  break;
+
+               SOP_FAIL(6);
+            }
+            if (nir_intrinsic_write_mask(intr) != 0xf ||
+                nir_intrinsic_component(intr) ||
+                intr->src[0].ssa->num_components != 4 ||
+                intr->src[0].ssa->bit_size != 32 ||
+                !nir_src_is_const(intr->src[1]) ||
+                nir_src_as_uint(intr->src[1]))
+               SOP_FAIL(7);
+            ++color_stores;
+            last_block_store = block == last_block;
+            break;
+         }
+
+         default:
+            break;
+         }
+      }
+   }
+
+   if (color_stores != 1 || !last_block_store)
+      SOP_FAIL(8);
+
+   return PCO_SOP_BLEND_PREMUL_OVER;
+#undef SOP_FAIL
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -985,6 +1321,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL,
             NULL);
 
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   pco_nir_promote_ubos(nir, data);
+
    if (data->common.robust_buffer_access) {
       NIR_PASS(_,
                nir,
@@ -1005,7 +1344,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_,
                nir,
                pco_nir_lower_null_descriptors,
-               pco_nir_lower_null_descriptor_all);
+               pco_nir_lower_null_descriptor_all,
+               &data->common);
    }
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
@@ -1055,10 +1395,24 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      if (!internal)
+      if (!internal && !data->fs.skip.alpha_to_coverage)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
 
-      NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+      data->fs.sop_blend = sop_blend_mode(nir, &data->fs);
+      if (data->fs.sop_blend != PCO_SOP_BLEND_NONE) {
+         /* RT0 is blended by the F16SOP unit in pco_nir_pfo. */
+         nir_lower_blend_options opts = data->fs.blend_opts;
+         const nir_lower_blend_channel replace = {
+            .func = PIPE_BLEND_ADD,
+            .src_factor = PIPE_BLENDFACTOR_ONE,
+            .dst_factor = PIPE_BLENDFACTOR_ZERO,
+         };
+         opts.rt[0].rgb = replace;
+         opts.rt[0].alpha = replace;
+         NIR_PASS(_, nir, nir_lower_blend, &opts);
+      } else {
+         NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+      }
 
       nir_opt_peephole_select_options peep_opts = {
          .limit = 0,
@@ -1067,7 +1421,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
       if (!internal)
-         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
+         NIR_PASS(_, nir, pco_nir_lower_sample_mask_out,
+                  !data->fs.skip.sample_check);
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);

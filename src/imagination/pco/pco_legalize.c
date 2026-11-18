@@ -16,6 +16,8 @@
 #include "util/macros.h"
 
 #include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 static inline bool ref_needs_olchk(pco_ref ref)
 {
@@ -884,13 +886,164 @@ static bool try_legalize_ditr_fence(pco_instr *instr)
    pco_builder b =
       pco_builder_create(instr->parent_func, pco_cursor_after_instr(instr));
 
-   /* Always insert a post-fence to enforce WDF ordering. */
-   pco_fence(&b);
+   /* Upstream inserts a post-fence to enforce WDF ordering. GE8320 does not
+    * need it (tools/pvr/textest.c, glmark2 without HWR) and it costs three
+    * instruction groups per textured fragment; PCO_DITR_POST_FENCE=1 restores
+    * it.
+    */
+   static int post_fence = -1;
+   if (post_fence < 0)
+      post_fence = !!getenv("PCO_DITR_POST_FENCE");
+
+   if (post_fence)
+      pco_fence(&b);
 
    if (ditr_needs_pre_fence(instr)) {
       b.cursor = pco_cursor_before_instr(instr);
       pco_fence(&b);
    }
+
+   return true;
+}
+
+/**
+ * \brief Fuses "ditrp; [wdf]; smp" into a single itrsmp when the iterated
+ * coordinates are only used by the sample (a non-dependent texture read, as
+ * the vendor compiler emits for texture2D(t, varying)).
+ *
+ * Runs after register allocation: the texture/sampler state must be in shared
+ * registers at offsets the itrsmp encoding can hold.
+ *
+ * \param[in,out] ditr DITRP instruction.
+ * \return True if the instructions were fused.
+ */
+#define ITRSMP_REJECT(n)                                              \
+   do {                                                                \
+      if (getenv("PCO_ITRSMP_DEBUG"))                                  \
+         fprintf(stderr, "itrsmp: rejected at check %d\n", n);         \
+      return false;                                                    \
+   } while (0)
+
+static bool try_fuse_itrsmp(pco_instr *ditr)
+{
+   static int disabled = -1;
+   if (disabled < 0)
+      disabled = !!getenv("PCO_NO_ITRSMP");
+   if (disabled)
+      return false;
+
+   if (ditr->op != PCO_OP_DITRP)
+      return false;
+
+   if (pco_instr_get_itr_mode(ditr) != PCO_ITR_MODE_PIXEL ||
+       pco_instr_get_sat(ditr) || pco_instr_get_f16(ditr) ||
+       pco_instr_get_exec_cnd(ditr) != PCO_EXEC_CND_E1_ZX ||
+       pco_instr_get_sched(ditr) != PCO_SCHED_NONE)
+      ITRSMP_REJECT(3);
+
+   if (pco_ref_get_imm(ditr->src[3]) != 2)
+      ITRSMP_REJECT(4);
+
+   pco_ref coords = ditr->dest[0];
+   if (!pco_ref_is_reg(coords) ||
+       pco_ref_get_reg_class(coords) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_chans(coords) != 2 ||
+       !pco_ref_is_reg(ditr->src[1]) || !pco_ref_is_reg(ditr->src[2]))
+      ITRSMP_REJECT(5);
+
+   pco_instr *wdf = pco_next_instr(ditr);
+   pco_instr *smp = wdf;
+   if (smp && smp->op == PCO_OP_WDF) {
+      if (pco_ref_get_drc(smp->src[0]) != pco_ref_get_drc(ditr->src[0]))
+         ITRSMP_REJECT(6);
+      smp = pco_next_instr(smp);
+   } else {
+      wdf = NULL;
+   }
+
+   if (!smp || smp->op != PCO_OP_SMP || smp->parent_block != ditr->parent_block)
+      ITRSMP_REJECT(7);
+
+   if (pco_instr_get_dim(smp) != PCO_DIM_2D || pco_instr_get_proj(smp) ||
+       pco_instr_get_lod_mode(smp) != PCO_LOD_MODE_NORMAL ||
+       pco_instr_get_pplod(smp) || pco_instr_get_tao(smp) ||
+       pco_instr_get_soo(smp) || pco_instr_get_sno(smp) ||
+       pco_instr_get_sb_mode(smp) != PCO_SB_MODE_NONE ||
+       pco_instr_get_array(smp) || pco_instr_get_integer(smp) ||
+       pco_instr_get_schedswap(smp) != PCO_SCHEDSWAP_NONE ||
+       pco_instr_get_mcu_cache_mode_ld(smp) != PCO_MCU_CACHE_MODE_LD_NORMAL ||
+       pco_instr_get_exec_cnd(smp) != PCO_EXEC_CND_E1_ZX ||
+       pco_instr_get_olchk(smp) || pco_instr_get_end(smp) ||
+       pco_instr_get_atom(smp))
+      ITRSMP_REJECT(8);
+
+   pco_ref tex = smp->src[1];
+   pco_ref smp_state = smp->src[3];
+   if (!pco_ref_is_null(smp->src[4]))
+      ITRSMP_REJECT(9);
+
+   if (!pco_ref_is_reg(smp->src[2]) ||
+       pco_ref_get_reg_class(smp->src[2]) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_reg_index(smp->src[2]) != pco_ref_get_reg_index(coords) ||
+       pco_ref_get_chans(smp->src[2]) != 2)
+      ITRSMP_REJECT(10);
+
+   if (!pco_ref_is_reg(tex) || pco_ref_get_reg_class(tex) != PCO_REG_CLASS_SHARED ||
+       !pco_ref_is_reg(smp_state) ||
+       pco_ref_get_reg_class(smp_state) != PCO_REG_CLASS_SHARED)
+      ITRSMP_REJECT(11);
+
+   unsigned tex_off = pco_ref_get_reg_index(tex);
+   unsigned smp_off = pco_ref_get_reg_index(smp_state);
+   if ((tex_off & 3) || (smp_off & 3) || tex_off > 252 || smp_off > 252)
+      ITRSMP_REJECT(12);
+
+   if (!pco_ref_is_reg(smp->dest[0]) ||
+       pco_ref_get_reg_class(smp->dest[0]) != PCO_REG_CLASS_TEMP)
+      ITRSMP_REJECT(13);
+
+   /* The iterated coordinates must not be read anywhere else; when the sample
+    * result overwrites all of them, later reads see the result instead.
+    */
+   unsigned c0 = pco_ref_get_reg_index(coords);
+   unsigned d0 = pco_ref_get_reg_index(smp->dest[0]);
+   bool overwritten = c0 >= d0 && c0 + 2 <= d0 + pco_ref_get_chans(smp->dest[0]);
+
+   pco_foreach_instr_in_func_from (later, smp) {
+      if (overwritten)
+         break;
+
+      pco_foreach_instr_src (psrc, later) {
+         if ((pco_ref_is_reg(*psrc) || pco_ref_is_idx_reg(*psrc)) &&
+             pco_refs_are_overlapping_regs(*psrc, coords))
+            ITRSMP_REJECT(14);
+      }
+   }
+
+   pco_builder b =
+      pco_builder_create(ditr->parent_func, pco_cursor_before_instr(ditr));
+   pco_itrsmp(&b,
+              smp->dest[0],
+              smp->src[0],
+              ditr->src[1],
+              ditr->src[2],
+              tex,
+              smp_state,
+              smp->src[5],
+              /* Like the vendor compiler: run for every instance of the
+               * quad so that gradients exist for the LOD calculation.
+               */
+              .exec_cnd = PCO_EXEC_CND_EX_ZX,
+              .itr_mode = PCO_ITR_MODE_PIXEL,
+              .f16 = pco_instr_get_f16(smp),
+              .dim = PCO_DIM_2D,
+              .fcnorm = pco_instr_get_fcnorm(smp),
+              .nncoords = pco_instr_get_nncoords(smp));
+
+   pco_instr_delete(ditr);
+   if (wdf)
+      pco_instr_delete(wdf);
+   pco_instr_delete(smp);
 
    return true;
 }
@@ -952,6 +1105,24 @@ bool pco_post_ra_legalize(pco_shader *shader)
    assert(!shader->is_grouped);
 
    bool progress = false;
+
+   if (shader->stage == MESA_SHADER_FRAGMENT && !shader->is_internal) {
+      pco_foreach_func_in_shader (func, shader) {
+         pco_foreach_block_in_func (block, func) {
+            bool fused;
+            do {
+               fused = false;
+               pco_foreach_instr_in_block (instr, block) {
+                  if (try_fuse_itrsmp(instr)) {
+                     fused = true;
+                     progress = true;
+                     break;
+                  }
+               }
+            } while (fused);
+         }
+      }
+   }
 
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func_safe (instr, func) {

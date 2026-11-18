@@ -31,8 +31,32 @@ struct pvr_render_target {
    uint32_t valid_mask;
 };
 
+/* XCLIPSE: an entry of pvr_device::rt_cache. */
+struct pvr_rt_cache_entry {
+   uint32_t width;
+   uint32_t height;
+   uint32_t layers;
+   uint32_t sample_count;
+
+   struct pvr_render_target render_target;
+};
+
 struct pvr_render_state {
    struct list_head link;
+
+   /* Kept by the device for reuse by later dynamic renders of the same shape
+    * (see pvr_rstate_cache_find()); freed when evicted (LRU, unused) or with
+    * the device.
+    */
+   bool cached;
+   uint32_t cache_sample_count;
+   uint32_t cache_output_regs_count;
+   uint32_t cache_tile_buffers_count;
+   /* Graphics sub-commands still referencing this cached state; only states
+    * with no users can be evicted. Protected by pvr_device::rs_mtx.
+    */
+   uint32_t cache_users;
+   uint64_t cache_last_use;
 
    uint32_t width;
    uint32_t height;

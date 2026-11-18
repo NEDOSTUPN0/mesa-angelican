@@ -2587,7 +2587,8 @@ zink_screen_export_dmabuf_semaphore(struct zink_screen *screen, struct zink_reso
    close(fd);
    if (ret) {
       if (errno == ENOTTY || errno == EBADF || errno == ENOSYS) {
-         assert(!"how did this fail?");
+         /* Kernels before 6.0 lack the dma-buf sync file ioctls: no implicit sync. */
+         static bool warned; if (!warned) { warned = true; mesa_logw("zink: dma-buf sync file ioctls unsupported, implicit sync disabled"); }
          return VK_NULL_HANDLE;
       } else {
          mesa_loge("MESA: failed to import sync file '%s'", strerror(errno));
@@ -2642,7 +2643,8 @@ zink_screen_import_dmabuf_semaphore(struct zink_screen *screen, struct zink_reso
       int ioctl_ret = drmIoctl(fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import);
       if (ioctl_ret) {
          if (errno == ENOTTY || errno == EBADF || errno == ENOSYS) {
-            assert(!"how did this fail?");
+            /* Kernels before 6.0 lack the dma-buf sync file ioctls: no implicit sync. */
+         static bool warned; if (!warned) { warned = true; mesa_logw("zink: dma-buf sync file ioctls unsupported, implicit sync disabled"); }
          } else {
             ret = true;
          }
@@ -3302,6 +3304,12 @@ init_driver_workarounds(struct zink_screen *screen)
    case VK_DRIVER_ID_MESA_TURNIP:
    case VK_DRIVER_ID_MESA_PANVK:
    case VK_DRIVER_ID_MESA_V3DV:
+   /* With tc renderpass info a window depth buffer that is cleared, then left
+    * for an FBO pass and drawn to afterwards (glmark2 refract/shadow) used to
+    * get storeOp DONT_CARE on the clear-only pass (zink_flush_clears runs
+    * without tc info and kept a stale storeOp), losing the clear on the
+    * tiler. ZINK_DEBUG=norp disables the tracking.
+    */
    case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:
    case VK_DRIVER_ID_IMAGINATION_PROPRIETARY:
    case VK_DRIVER_ID_QUALCOMM_PROPRIETARY:

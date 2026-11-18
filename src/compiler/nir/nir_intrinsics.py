@@ -3286,6 +3286,14 @@ intrinsic("load_coeff_pco", src_comp=[1], dest_comp=0, bit_sizes=[32])
 # frag_store_pco(data, offset/base)
 intrinsic("frag_store_pco", src_comp=[1], indices=[BASE], bit_sizes=[32])
 
+# sop_blend_pco(vec4 colour): blend into the pixel output with the F16SOP unit.
+# BASE = blend mode (PCO_SOP_BLEND_*).
+intrinsic("sop_blend_pco", src_comp=[4], indices=[BASE, IO_SEMANTICS], bit_sizes=[32])
+
+# sop_blend_texmul_pco(F16 smp result, r, g, b, a factors): as sop_blend_pco with
+# colour = texture * factors, the multiply done by the F16SOP unit.
+intrinsic("sop_blend_texmul_pco", src_comp=[4, 1, 1, 1, 1], indices=[BASE, IO_SEMANTICS], bit_sizes=[32])
+
 # dma_ld_pco(address)
 intrinsic("dma_ld_pco", src_comp=[2], dest_comp=0, flags=[CAN_ELIMINATE], bit_sizes=[32])
 

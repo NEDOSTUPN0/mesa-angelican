@@ -25,6 +25,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <vulkan/vulkan.h>
 
@@ -153,6 +155,64 @@ static VkResult pvr_srv_sync_get_status(struct vk_sync *wait,
 /* abs_timeout_ns == 0 -> Get status without waiting.
  * abs_timeout_ns == ~0 -> Wait infinitely.
  * else wait for the given abs_timeout_ns in nanoseconds. */
+/* Waits for all fds of several syncs with one poll() instead of one per sync.
+ * Returns VK_INCOMPLETE if a sync is pending (no fd yet), so that the caller
+ * falls back to the generic loop.
+ */
+static VkResult pvr_srv_sync_wait_all_fds(uint32_t wait_count,
+                                          const struct vk_sync_wait *waits,
+                                          uint64_t abs_timeout_ns)
+{
+   struct pollfd stack_fds[16];
+   struct pvr_srv_sync *stack_syncs[16];
+
+   if (wait_count > ARRAY_SIZE(stack_fds))
+      return VK_INCOMPLETE;
+
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < wait_count; i++) {
+      struct pvr_srv_sync *srv_sync = to_srv_sync(waits[i].sync);
+
+      if (srv_sync->signaled)
+         continue;
+      if (srv_sync->fd == -1)
+         return VK_INCOMPLETE;
+
+      stack_fds[n] = (struct pollfd){ .fd = srv_sync->fd, .events = POLLIN };
+      stack_syncs[n] = srv_sync;
+      n++;
+   }
+
+   while (n) {
+      int ret = poll(stack_fds, n, pvr_get_relative_time_ms(abs_timeout_ns));
+      if (ret < 0) {
+         if (errno == EINTR || errno == EAGAIN)
+            continue;
+         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+      }
+      if (ret == 0)
+         return VK_TIMEOUT;
+
+      uint32_t left = 0;
+      for (uint32_t i = 0; i < n; i++) {
+         if (stack_fds[i].revents & (POLLERR | POLLNVAL))
+            return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+
+         if (stack_fds[i].revents & POLLIN) {
+            pvr_set_sync_state(stack_syncs[i], true);
+         } else {
+            stack_fds[left] = stack_fds[i];
+            stack_fds[left].revents = 0;
+            stack_syncs[left] = stack_syncs[i];
+            left++;
+         }
+      }
+      n = left;
+   }
+
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_srv_sync_wait_many(struct vk_device *device,
                                        uint32_t wait_count,
                                        const struct vk_sync_wait *waits,
@@ -160,6 +220,13 @@ static VkResult pvr_srv_sync_wait_many(struct vk_device *device,
                                        uint64_t abs_timeout_ns)
 {
    bool wait_any = !!(wait_flags & VK_SYNC_WAIT_ANY);
+
+   if (!wait_any && wait_count > 1) {
+      VkResult result =
+         pvr_srv_sync_wait_all_fds(wait_count, waits, abs_timeout_ns);
+      if (result != VK_INCOMPLETE)
+         return result;
+   }
 
    while (true) {
       bool have_unsignaled = false;
@@ -231,19 +298,14 @@ static VkResult pvr_srv_sync_export_sync_file(struct vk_device *device,
                                               int *sync_file)
 {
    struct pvr_srv_sync *srv_sync = to_srv_sync(sync);
-   VkResult result;
    int fd;
 
+   /* XCLIPSE: DDK 1.11 cannot make software fences; a signaled sync with no fence exports as
+    * -1, which every sync file consumer treats as already signaled. */
    if (srv_sync->fd < 0) {
-      struct pvr_device *driver_device =
-         container_of(device, struct pvr_device, vk);
-
-      result = pvr_srv_sync_get_presignaled_sync(driver_device, &srv_sync);
-      if (result != VK_SUCCESS)
-         return result;
+      *sync_file = -1;
+      return VK_SUCCESS;
    }
-
-   assert(srv_sync->fd >= 0);
 
    fd = os_dupfd_cloexec(srv_sync->fd);
    if (fd < 0)

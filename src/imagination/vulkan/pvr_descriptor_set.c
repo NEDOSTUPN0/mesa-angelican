@@ -245,6 +245,8 @@ VkResult pvr_CreateDescriptorSetLayout(
    free(bindings);
    free(binding_flags);
 
+   layout->null_image = device->null_image_state;
+
    *pSetLayout = pvr_descriptor_set_layout_to_handle(layout);
 
    return VK_SUCCESS;

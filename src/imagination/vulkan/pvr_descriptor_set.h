@@ -54,6 +54,9 @@ struct pvr_descriptor_set_layout {
    uint32_t stage_flags; /** Which stages can use this binding. */
 
    unsigned size; /** Size in bytes. */
+
+   /** Image state written for VK_NULL_HANDLE image views. */
+   struct pvr_image_descriptor null_image;
 };
 
 struct pvr_descriptor_pool {

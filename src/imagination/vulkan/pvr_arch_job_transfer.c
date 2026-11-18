@@ -767,6 +767,15 @@ pvr_mem_layout_spec(const struct pvr_transfer_cmd_surface *surface,
              * limit and twiddled == strided when 1px stride.
              */
             *mem_layout_out = PVR_MEMLAYOUT_TWIDDLED;
+         } else if (*height_out == 1U &&
+                    (unsigned_stride &
+                     (ROGUE_PBESTATE_REG_WORD0_LINESTRIDE_UNIT_SIZE - 1U))) {
+            /* Only one row is written, so the stride is free: round it up
+             * instead of taking the double stride clip blit path.
+             */
+            unsigned_stride =
+               ALIGN_POT(unsigned_stride,
+                         ROGUE_PBESTATE_REG_WORD0_LINESTRIDE_UNIT_SIZE);
          }
       }
 
@@ -1946,7 +1955,12 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
             mem_ptr[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
                fui(tmp);
 
-            tmp = ((float)(consts[i]) + (i == 1U ? offset : 0.0f)) /
+            /* The shader scales the integer pixel position; map pixel centres
+             * instead, otherwise flipped blits are off by one texel and scaled
+             * ones are biased by half a destination pixel.
+             */
+            tmp = ((float)(consts[i]) + 0.5f * (float)nums[i] +
+                   (i == 1U ? offset : 0.0f)) /
                   (float)(denom[i]);
             mem_ptr[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
                fui(tmp);
@@ -5331,7 +5345,8 @@ pvr_get_custom_mapping(const struct pvr_device_info *dev_info,
       return false;
    }
 
-   if (transfer_cmd->dst.mem_layout == PVR_MEMLAYOUT_LINEAR) {
+   if (transfer_cmd->dst.mem_layout == PVR_MEMLAYOUT_LINEAR &&
+       transfer_cmd->dst.height > 1U) {
       custom_mapping->double_stride = !pvr_is_pbe_stride_aligned(
          transfer_cmd->dst.stride * custom_mapping->texel_extend_dst);
    }
@@ -5952,10 +5967,12 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
 {
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
-   struct pvr_transfer_submit submit = { 0U };
+   struct pvr_transfer_submit submit;
    bool finished = false;
    uint32_t pass = 0U;
    VkResult result;
+
+   submit.prep_count = 0U;
 
    /* Transfer queue might decide to do a blit in multiple passes. When the
     * prepare doesn't set the finished flag this code will keep calling the

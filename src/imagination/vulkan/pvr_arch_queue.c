@@ -990,10 +990,25 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
 
 static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
                                         struct vk_sync_wait *waits,
-                                        uint32_t wait_count)
+                                        uint32_t wait_count,
+                                        uint32_t used_job_types)
 {
    struct pvr_device *device = queue->device;
    VkResult result;
+
+   /* Waits that have already completed need no per-stage null jobs (the
+    * common case when the CPU is the bottleneck); one status check is much
+    * cheaper than a dup/merge per job type.
+    */
+   result = vk_sync_wait_many(&device->vk,
+                              wait_count,
+                              waits,
+                              VK_SYNC_WAIT_COMPLETE,
+                              0);
+   if (result == VK_SUCCESS)
+      return VK_SUCCESS;
+   if (result != VK_TIMEOUT)
+      return result;
 
    STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count);
    if (!stage_waits)
@@ -1002,6 +1017,9 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
       struct vk_sync_signal next_job_wait_signal_sync;
       uint32_t stage_wait_count = 0;
+
+      if (!(used_job_types & BITFIELD_BIT(i)))
+         continue;
 
       for (uint32_t wait_idx = 0; wait_idx < wait_count; wait_idx++) {
          if (!(pvr_stage_mask_dst(waits[wait_idx].stage_mask) &
@@ -1063,9 +1081,39 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
       return result;
 
    if (submit->wait_count) {
+      /* Only job types that run in this submission consume the per-type wait
+       * syncs; event sub-commands may use any, keep all for those.
+       */
+      uint32_t used_job_types = 0;
+      for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
+         struct pvr_cmd_buffer *cmd_buffer =
+            container_of(submit->command_buffers[i], struct pvr_cmd_buffer, vk);
+
+         list_for_each_entry (struct pvr_sub_cmd, sub_cmd, &cmd_buffer->sub_cmds, link) {
+            switch (sub_cmd->type) {
+            case PVR_SUB_CMD_TYPE_GRAPHICS:
+               used_job_types |= BITFIELD_BIT(PVR_JOB_TYPE_GEOM) |
+                                 BITFIELD_BIT(PVR_JOB_TYPE_FRAG);
+               break;
+            case PVR_SUB_CMD_TYPE_COMPUTE:
+               used_job_types |= BITFIELD_BIT(PVR_JOB_TYPE_COMPUTE);
+               break;
+            case PVR_SUB_CMD_TYPE_TRANSFER:
+               used_job_types |= BITFIELD_BIT(PVR_JOB_TYPE_TRANSFER);
+               break;
+            default:
+               used_job_types = BITFIELD_MASK(PVR_JOB_TYPE_MAX);
+               break;
+            }
+         }
+      }
+      if (!submit->command_buffer_count)
+         used_job_types = BITFIELD_MASK(PVR_JOB_TYPE_MAX);
+
       result = pvr_process_queue_waits(driver_queue,
                                        submit->waits,
-                                       submit->wait_count);
+                                       submit->wait_count,
+                                       used_job_types);
       if (result != VK_SUCCESS)
          return result;
    }

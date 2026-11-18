@@ -28,12 +28,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "fw-api/pvr_rogue_fwif.h"
 #include "fw-api/pvr_rogue_fwif_rf.h"
+#include "fw-api/pvr_rogue_fwif_ddk111.h"
 #include "pvr_csb.h"
 #include "pvr_job_render.h"
 #include "pvr_srv.h"
@@ -359,7 +363,6 @@ VkResult PVR_PER_ARCH(srv_render_target_dataset_create)(
    isp_mtile_size = pvr_rogue_get_cr_isp_mtile_size_val(dev_info,
                                                         &mtile_info,
                                                         create_info->samples);
-
    pvr_rogue_ct_te_init(dev_info,
                         &mtile_info,
                         create_info->samples,
@@ -399,6 +402,21 @@ VkResult PVR_PER_ARCH(srv_render_target_dataset_create)(
 
    srv_rt_dataset->rt_datas[0].handle = handles[0];
    srv_rt_dataset->rt_datas[1].handle = handles[1];
+
+   if (getenv("PVR_RT_LOG")) {
+      fprintf(stderr,
+              "pvr rt_dataset %p %ux%u samples %u layers %u hwrt %08x %08x "
+              "mtile %u,%u tiles %u,%u rgn_hdr %" PRIu64 " tpc %u/%u tpc_addr %" PRIx64
+              " vheap %" PRIx64 " rgn0 %" PRIx64 "\n",
+              (void *)srv_rt_dataset, create_info->width, create_info->height, create_info->samples,
+              create_info->layers, pvr_srv_rgx_hwrt_data_fw_addr(handles[0]),
+              pvr_srv_rgx_hwrt_data_fw_addr(handles[1]), mtile_info.mtile_x1,
+              mtile_info.mtile_y1, mtile_info.x_tile_max, mtile_info.y_tile_max,
+              (uint64_t)create_info->rgn_header_size, create_info->tpc_size,
+              create_info->tpc_stride, create_info->tpc_dev_addr.addr,
+              create_info->vheap_table_dev_addr.addr,
+              create_info->rt_datas[0].rgn_header_dev_addr.addr);
+   }
 
    for (uint32_t i = 0; i < ARRAY_SIZE(srv_rt_dataset->rt_datas); i++) {
       srv_rt_dataset->rt_datas[i].sync_prim = pvr_srv_sync_prim_alloc(srv_ws);
@@ -466,23 +484,26 @@ static void pvr_srv_render_ctx_fw_static_state_init(
    }
 }
 
+/* The TA and 3D commands are the DDK 1.13 ones (fw-api/pvr_rogue_fwif_ddk111.h). */
+
+
 static uint32_t
-pvr_srv_geometry_cmd_stream_load(struct rogue_fwif_cmd_ta *const cmd,
+pvr_srv_geometry_cmd_stream_load(struct ddk113_fwif_cmd_ta *const cmd,
                                  const uint8_t *const stream,
                                  const uint32_t stream_len,
                                  const struct pvr_device_info *const dev_info)
 {
    const uint32_t *stream_ptr = (const uint32_t *)stream;
-   struct rogue_fwif_ta_regs *const regs = &cmd->regs;
+   struct ddk113_fwif_ta_regs *const regs = &cmd->regs;
    uint32_t main_stream_len =
       pvr_csb_unpack((const uint64_t *)stream_ptr, KMD_STREAM_HDR).length;
 
    stream_ptr += pvr_cmd_length(KMD_STREAM_HDR);
 
-   regs->vdm_ctrl_stream_base = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->vdm_ctrl_stream_base, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_VDM_CTRL_STREAM_BASE);
 
-   regs->tpu_border_colour_table = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->tpu_border_colour_table, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_TPU_BORDER_COLOUR_TABLE_VDM);
 
    regs->ppp_ctrl = *stream_ptr;
@@ -492,9 +513,31 @@ pvr_srv_geometry_cmd_stream_load(struct rogue_fwif_cmd_ta *const cmd,
    stream_ptr += pvr_cmd_length(CR_TE_PSG);
 
    regs->vdm_context_resume_task0_size = *stream_ptr;
+
+   /* Experiment switches (PVR_TA_VENDOR bit mask) to match the vendor's TA
+    * registers: 1 = te_psg 0, 2 = no context resume task size, 4 = ppp_ctrl
+    * opengl + default point size bits.
+    */
+   {
+      static int vendor_mask = -1;
+      if (vendor_mask < 0) {
+         const char *e = getenv("PVR_TA_VENDOR");
+         vendor_mask = e ? atoi(e) : 0;
+      }
+      if (vendor_mask & 1)
+         regs->te_psg = 0;
+      if (vendor_mask & 2)
+         regs->vdm_context_resume_task0_size = 0;
+      if (vendor_mask & 4)
+         regs->ppp_ctrl |= 0x101;
+      if (vendor_mask & 8)
+         regs->te_psg &= ~(1U << 17); /* completeonterminate */
+      if (vendor_mask & 16)
+         regs->te_psg &= ~0x7ffU; /* region_stride */
+   }
    stream_ptr += pvr_cmd_length(VDMCTRL_PDS_STATE0);
 
-   regs->view_idx = *stream_ptr;
+   /* view_idx: 1.11 has no multiview. */
    stream_ptr++;
 
    assert((const uint8_t *)stream_ptr - stream <= stream_len);
@@ -504,7 +547,7 @@ pvr_srv_geometry_cmd_stream_load(struct rogue_fwif_cmd_ta *const cmd,
 }
 
 static void pvr_srv_geometry_cmd_ext_stream_load(
-   struct rogue_fwif_cmd_ta *const cmd,
+   struct ddk113_fwif_cmd_ta *const cmd,
    const uint8_t *const stream,
    const uint32_t stream_len,
    const uint32_t ext_stream_offset,
@@ -512,7 +555,7 @@ static void pvr_srv_geometry_cmd_ext_stream_load(
 {
    const uint32_t *ext_stream_ptr =
       (const uint32_t *)((uint8_t *)stream + ext_stream_offset);
-   struct rogue_fwif_ta_regs *const regs = &cmd->regs;
+   struct ddk113_fwif_ta_regs *const regs = &cmd->regs;
 
    struct ROGUE_KMD_STREAM_EXTHDR_GEOM0 header0;
 
@@ -531,7 +574,9 @@ static void pvr_srv_geometry_cmd_ext_stream_load(
 static void
 srv_geometry_cmd_init(const struct pvr_winsys_render_submit_info *submit_info,
                       const struct pvr_srv_sync_prim *sync_prim,
-                      struct rogue_fwif_cmd_ta *cmd,
+                      struct ddk113_fwif_cmd_ta *cmd,
+                      const struct pvr_srv_winsys *srv_ws,
+                      uint32_t hw_rt_data,
                       const struct pvr_device_info *const dev_info)
 {
    const struct pvr_winsys_geometry_state *state = &submit_info->geometry;
@@ -539,7 +584,9 @@ srv_geometry_cmd_init(const struct pvr_winsys_render_submit_info *submit_info,
 
    memset(cmd, 0, sizeof(*cmd));
 
-   cmd->cmd_shared.cmn.frame_num = submit_info->frame_num;
+   /* The kernel fills in the shared header (HWRT data, PR buffers). */
+   cmd->regs.pds_ctrl = DDK111_FWIF_TA_PDS_CTRL;
+   cmd->flags = DDK113_FWIF_TAFLAGS_UNKNOWN_20;
 
    ext_stream_offset = pvr_srv_geometry_cmd_stream_load(cmd,
                                                         state->fw_stream,
@@ -560,57 +607,55 @@ srv_geometry_cmd_init(const struct pvr_winsys_render_submit_info *submit_info,
    if (state->flags.is_last_geometry)
       cmd->flags |= ROGUE_FWIF_TAFLAGS_LASTKICK;
 
-   if (state->flags.use_single_core)
-      cmd->flags |= ROGUE_FWIF_TAFLAGS_SINGLE_CORE;
-
-   cmd->partial_render_ta_3d_fence.ufo_addr.addr =
+   cmd->partial_render_ta_3d_fence.ufo_addr =
       pvr_srv_sync_prim_get_fw_addr(sync_prim);
    cmd->partial_render_ta_3d_fence.value = sync_prim->value;
 }
 
 static uint32_t
-pvr_srv_fragment_cmd_stream_load(struct rogue_fwif_cmd_3d *const cmd,
+pvr_srv_fragment_cmd_stream_load(struct ddk113_fwif_cmd_3d *const cmd,
                                  const uint8_t *const stream,
                                  const uint32_t stream_len,
                                  const struct pvr_device_info *const dev_info)
 {
    const uint32_t *stream_ptr = (const uint32_t *)stream;
-   struct rogue_fwif_3d_regs *const regs = &cmd->regs;
+   struct ddk113_fwif_3d_regs *const regs = &cmd->regs;
    uint32_t main_stream_len =
       pvr_csb_unpack((const uint64_t *)stream_ptr, KMD_STREAM_HDR).length;
 
    stream_ptr += pvr_cmd_length(KMD_STREAM_HDR);
 
-   regs->isp_scissor_base = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->isp_scissor_base, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_ISP_SCISSOR_BASE);
 
-   regs->isp_dbias_base = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->isp_dbias_base, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_ISP_DBIAS_BASE);
 
-   regs->isp_oclqry_base = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->isp_oclqry_base, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_ISP_OCLQRY_BASE);
 
-   regs->isp_zlsctl = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->isp_zlsctl, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_ISP_ZLSCTL);
 
-   regs->isp_zload_store_base = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->isp_zload_store_base, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_ISP_ZLOAD_BASE);
 
-   regs->isp_stencil_load_store_base = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->isp_stencil_load_store_base, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_ISP_STENCIL_LOAD_BASE);
 
-   if (PVR_HAS_FEATURE(dev_info, requires_fb_cdc_zls_setup)) {
-      regs->fb_cdc_zls = *(const uint64_t *)stream_ptr;
+   if (PVR_HAS_FEATURE(dev_info, requires_fb_cdc_zls_setup))
       stream_ptr += 2U;
+
+   /* Mesa emits three PBE state words per target, 1.11 takes the first two; the third is 0 for
+    * this GPU. */
+   STATIC_ASSERT(ARRAY_SIZE(regs->pbe_word) == 8U);
+   STATIC_ASSERT(ARRAY_SIZE(regs->pbe_word[0]) == 2U);
+   for (uint32_t i = 0; i < 8U; i++) {
+      memcpy(regs->pbe_word[i], stream_ptr, sizeof(regs->pbe_word[i]));
+      stream_ptr += 3U * 2U;
    }
 
-   STATIC_ASSERT(ARRAY_SIZE(regs->pbe_word) == 8U);
-   STATIC_ASSERT(ARRAY_SIZE(regs->pbe_word[0]) == 3U);
-   STATIC_ASSERT(sizeof(regs->pbe_word[0][0]) == sizeof(uint64_t));
-   memcpy(regs->pbe_word, stream_ptr, sizeof(regs->pbe_word));
-   stream_ptr += 8U * 3U * 2U;
-
-   regs->tpu_border_colour_table = *(const uint64_t *)stream_ptr;
+   memcpy(&regs->tpu_border_colour_table, stream_ptr, sizeof(uint64_t));
    stream_ptr += pvr_cmd_length(CR_TPU_BORDER_COLOUR_TABLE_PDM);
 
    STATIC_ASSERT(ARRAY_SIZE(regs->pds_bgnd) == 3U);
@@ -623,7 +668,8 @@ pvr_srv_fragment_cmd_stream_load(struct rogue_fwif_cmd_3d *const cmd,
    memcpy(regs->pds_pr_bgnd, stream_ptr, sizeof(regs->pds_pr_bgnd));
    stream_ptr += 3U * 2U;
 
-   STATIC_ASSERT(ARRAY_SIZE(regs->usc_clear_register) == 8U);
+   /* 1.11 has four of Mesa's eight clear registers. */
+   STATIC_ASSERT(ARRAY_SIZE(regs->usc_clear_register) == 4U);
    STATIC_ASSERT(sizeof(regs->usc_clear_register[0]) == sizeof(uint32_t));
    memcpy(regs->usc_clear_register,
           stream_ptr,
@@ -648,37 +694,29 @@ pvr_srv_fragment_cmd_stream_load(struct rogue_fwif_cmd_3d *const cmd,
    regs->event_pixel_pds_info = *stream_ptr;
    stream_ptr += pvr_cmd_length(CR_EVENT_PIXEL_PDS_INFO);
 
-   if (PVR_HAS_FEATURE(dev_info, cluster_grouping)) {
-      regs->pixel_phantom = *stream_ptr;
+   if (PVR_HAS_FEATURE(dev_info, cluster_grouping))
       stream_ptr++;
-   }
 
-   regs->view_idx = *stream_ptr;
+   /* view_idx: 1.11 has no multiview. */
    stream_ptr++;
 
    regs->event_pixel_pds_data = *stream_ptr;
    stream_ptr += pvr_cmd_length(CR_EVENT_PIXEL_PDS_DATA);
 
-   if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support)) {
-      regs->isp_oclqry_stride = *stream_ptr;
+   if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support))
       stream_ptr++;
-   }
 
-   if (PVR_HAS_FEATURE(dev_info, zls_subtile)) {
-      regs->isp_zls_pixels = *stream_ptr;
+   if (PVR_HAS_FEATURE(dev_info, zls_subtile))
       stream_ptr += pvr_cmd_length(CR_ISP_ZLS_PIXELS);
-   }
 
-   cmd->zls_stride = *stream_ptr;
+      cmd->zls_stride = *stream_ptr;
    stream_ptr++;
 
    cmd->sls_stride = *stream_ptr;
    stream_ptr++;
 
-   if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support)) {
-      cmd->execute_count = *stream_ptr;
+   if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support))
       stream_ptr++;
-   }
 
    assert((const uint8_t *)stream_ptr - stream <= stream_len);
    assert((const uint8_t *)stream_ptr - stream == main_stream_len);
@@ -687,7 +725,7 @@ pvr_srv_fragment_cmd_stream_load(struct rogue_fwif_cmd_3d *const cmd,
 }
 
 static void pvr_srv_fragment_cmd_ext_stream_load(
-   struct rogue_fwif_cmd_3d *const cmd,
+   struct ddk113_fwif_cmd_3d *const cmd,
    const uint8_t *const stream,
    const uint32_t stream_len,
    const uint32_t ext_stream_offset,
@@ -695,7 +733,7 @@ static void pvr_srv_fragment_cmd_ext_stream_load(
 {
    const uint32_t *ext_stream_ptr =
       (const uint32_t *)((uint8_t *)stream + ext_stream_offset);
-   struct rogue_fwif_3d_regs *const regs = &cmd->regs;
+   struct ddk113_fwif_3d_regs *const regs = &cmd->regs;
 
    struct ROGUE_KMD_STREAM_EXTHDR_FRAG0 header0;
 
@@ -711,16 +749,16 @@ static void pvr_srv_fragment_cmd_ext_stream_load(
    assert((const uint8_t *)ext_stream_ptr - stream == stream_len);
 }
 
-static void srv_fragment_cmd_init(struct rogue_fwif_cmd_3d *cmd,
+static void srv_fragment_cmd_init(struct ddk113_fwif_cmd_3d *cmd,
                                   const struct pvr_winsys_fragment_state *state,
-                                  const struct pvr_device_info *dev_info,
-                                  uint32_t frame_num)
+                                  const struct pvr_srv_winsys *srv_ws,
+                                  uint32_t hw_rt_data,
+                                  const struct pvr_device_info *dev_info)
 {
    uint32_t ext_stream_offset;
 
    memset(cmd, 0, sizeof(*cmd));
 
-   cmd->cmd_shared.cmn.frame_num = frame_num;
 
    ext_stream_offset = pvr_srv_fragment_cmd_stream_load(cmd,
                                                         state->fw_stream,
@@ -744,14 +782,11 @@ static void srv_fragment_cmd_init(struct rogue_fwif_cmd_3d *cmd,
    if (state->flags.prevent_cdm_overlap)
       cmd->flags |= ROGUE_FWIF_RENDERFLAGS_PREVENT_CDM_OVERLAP;
 
-   if (state->flags.use_single_core)
-      cmd->flags |= ROGUE_FWIF_RENDERFLAGS_SINGLE_CORE;
-
    if (state->flags.get_vis_results)
       cmd->flags |= ROGUE_FWIF_RENDERFLAGS_GETVISRESULTS;
 
-   if (state->flags.has_spm_scratch_buffer)
-      cmd->flags |= ROGUE_FWIF_RENDERFLAGS_SPMSCRATCHBUFFER;
+   /* SPMSCRATCHBUFFER is left out: in 1.11 the vendor sets it together with
+    * pr_buffers[MSAABUFFER], and no PR buffers are passed. */
 
    if (state->flags.disable_pixel_merging)
       cmd->flags |= ROGUE_FWIF_RENDERFLAGS_DISABLE_PIXELMERGE;
@@ -777,9 +812,11 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
    struct pvr_srv_sync *srv_signal_sync_geom;
    struct pvr_srv_sync *srv_signal_sync_frag;
 
-   struct rogue_fwif_cmd_ta geom_cmd;
-   struct rogue_fwif_cmd_3d frag_cmd = { 0 };
-   struct rogue_fwif_cmd_3d pr_cmd = { 0 };
+   const uint32_t hw_rt_data = pvr_srv_rgx_hwrt_data_fw_addr(rt_data_handle);
+
+   struct ddk113_fwif_cmd_ta geom_cmd;
+   struct ddk113_fwif_cmd_3d frag_cmd = { 0 };
+   struct ddk113_fwif_cmd_3d pr_cmd = { 0 };
 
    uint8_t *frag_cmd_ptr = NULL;
    uint32_t frag_cmd_size = 0;
@@ -797,18 +834,25 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
    int fence_geom;
 
    VkResult result;
-   srv_geometry_cmd_init(submit_info, sync_prim, &geom_cmd, dev_info);
+   srv_geometry_cmd_init(submit_info,
+                         sync_prim,
+                         &geom_cmd,
+                         srv_ws,
+                         hw_rt_data,
+                         dev_info);
 
    srv_fragment_cmd_init(&pr_cmd,
                          &submit_info->fragment_pr,
-                         dev_info,
-                         submit_info->frame_num);
+                         srv_ws,
+                         hw_rt_data,
+                         dev_info);
 
    if (submit_info->has_fragment_job) {
       srv_fragment_cmd_init(&frag_cmd,
                             &submit_info->fragment,
-                            dev_info,
-                            submit_info->frame_num);
+                            srv_ws,
+                            hw_rt_data,
+                            dev_info);
 
       frag_cmd_ptr = (uint8_t *)&frag_cmd;
       frag_cmd_size = sizeof(frag_cmd);
@@ -851,6 +895,14 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
 
    /* Geometery is always kicked */
    geom_sync_update_value = ++current_sync_value;
+
+   /* partial_render_ta_3d_fence keeps the pre-kick value set by
+    * srv_geometry_cmd_init(). The 1.13 firmware checks "UFO >= value" when the
+    * TA runs out of memory with the free list at its maximum ("OOM TA/3D PR
+    * Check" in the FW trace); with the post-kick value (img-pvr's choice for
+    * 1.11) that check fails, no deferred ZS/MSAA PR buffers exist, the SPM
+    * state becomes "PR blocked" and the TA never finishes.
+    */
 
    if (submit_info->has_fragment_job) {
       frag_sync_update_count = 1;
@@ -918,6 +970,14 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
 
    if (result != VK_SUCCESS)
       goto end_close_in_fds;
+
+   if (getenv("PVR_KICK_LOG")) {
+      fprintf(stderr, "pvr kick rtds %p idx %u job %u first %d last %d frag %d sync %u\n",
+              (void *)srv_rt_dataset, submit_info->rt_data_idx, submit_info->job_num,
+              submit_info->geometry.flags.is_first_geometry,
+              submit_info->geometry.flags.is_last_geometry,
+              submit_info->has_fragment_job, current_sync_value);
+   }
 
    /* The job submission was succesful, update the sync prim value. */
    sync_prim->value = current_sync_value;

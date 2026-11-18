@@ -70,6 +70,11 @@ enum pco_front_face_op {
 };
 
 /** PCO fragment shader-specific data. */
+enum pco_sop_blend {
+   PCO_SOP_BLEND_NONE = 0,
+   PCO_SOP_BLEND_PREMUL_OVER, /* src ONE, dst ONE_MINUS_SRC_ALPHA, ADD */
+};
+
 typedef struct _pco_fs_data {
    /** Varyings/input mappings. */
    pco_range varyings[VARYING_SLOT_MAX];
@@ -100,6 +105,7 @@ typedef struct _pco_fs_data {
 
    /* Blend options. */
    nir_lower_blend_options blend_opts;
+   unsigned sop_blend; /** PCO_SOP_BLEND_* used for RT0 (set by the compiler). */
    pco_range blend_consts;
    uint8_t blend_consts_needed;
 
@@ -128,6 +134,16 @@ typedef struct _pco_fs_data {
    struct {
       bool color_write_enable;
    } meta_present;
+
+   /* Set by the pipeline when the state makes these paths dead: they make the
+    * shader discard-capable, which forces the punch-through pass type (no HSR,
+    * ISP waits for every fragment).
+    */
+   struct {
+      bool alpha_to_coverage; /** A2C can never be enabled. */
+      bool sample_check; /** Sample mask is static and full, no sample shading. */
+      bool alpha_to_one; /** Alpha-to-one can never be enabled. */
+   } skip;
 } pco_fs_data;
 
 /** PCO compute shader-specific data. */
@@ -169,6 +185,14 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
+
+   /** Whether the descriptor binding is a dynamic buffer. */
+   bool is_dyn_buf;
+
+   /** Shared registers holding the UBO contents (DMA'd by the PDS on every
+    * task), count 0 if the UBO is not promoted.
+    */
+   pco_range promoted;
 } pco_binding_data;
 
 /** PCO descriptor set data. */
@@ -233,6 +257,13 @@ typedef struct _pco_common_data {
    bool image_2d_view_of_3d;
    bool image_sliced_view_of_3d;
    bool multiview;
+   /** UBOs whose contents were promoted to shared registers. */
+   struct {
+      unsigned desc_set;
+      unsigned binding;
+      pco_range range;
+   } promoted_ubos[4];
+   unsigned promoted_ubo_count;
 } pco_common_data;
 
 /** PCO shader data. */

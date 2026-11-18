@@ -6,6 +6,7 @@
  */
 
 #include "util/u_thread.h"
+#include "util/u_xclipse_prof.h"
 #include "util/perf/u_perfetto.h"
 
 #include "macros.h"
@@ -65,6 +66,36 @@ thread_routine(void *arg)
    return ret;
 }
 
+#if defined(HAVE_PTHREAD) && !DETECT_OS_FUCHIA
+/* musl gives new threads only 128 KiB of stack; driver submit paths (e.g. the
+ * PowerVR transfer queue) keep large structs on the stack and overflow it.
+ */
+#define U_THREAD_MIN_STACK_SIZE (2u * 1024u * 1024u)
+
+static void *
+thread_routine_pthread(void *arg)
+{
+   return (void *)(intptr_t)thread_routine(arg);
+}
+
+static int
+u_thread_create_pthread(thrd_t *thrd, void *paramp)
+{
+   pthread_attr_t attr;
+   size_t stack_size = 0;
+   int ret;
+
+   if (pthread_attr_init(&attr) != 0)
+      return thrd_error;
+   if (pthread_attr_getstacksize(&attr, &stack_size) != 0 ||
+       stack_size < U_THREAD_MIN_STACK_SIZE)
+      pthread_attr_setstacksize(&attr, U_THREAD_MIN_STACK_SIZE);
+   ret = pthread_create(thrd, &attr, thread_routine_pthread, paramp);
+   pthread_attr_destroy(&attr);
+   return ret == 0 ? thrd_success : thrd_error;
+}
+#endif
+
 int u_thread_create(thrd_t *thrd, int (*routine)(void *), void *param)
 {
    struct u_thread_param *paramp = malloc(sizeof(*paramp));
@@ -84,8 +115,11 @@ int u_thread_create(thrd_t *thrd, int (*routine)(void *), void *param)
     * that tracking mechanism.
     */
    sigdelset(&new_set, SIGSEGV);
+   /* The Xclipse field profiler samples every thread with SIGPROF. */
+   if (u_xclipse_prof_armed())
+      sigdelset(&new_set, SIGPROF);
    pthread_sigmask(SIG_BLOCK, &new_set, &saved_set);
-   ret = thrd_create(thrd, thread_routine, paramp);
+   ret = u_thread_create_pthread(thrd, paramp);
    pthread_sigmask(SIG_SETMASK, &saved_set, NULL);
 #else
    ret = thrd_create(thrd, thread_routine, paramp);

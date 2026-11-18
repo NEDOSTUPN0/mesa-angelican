@@ -21,30 +21,123 @@
  * SOFTWARE.
  */
 
+/*
+ * This file speaks services DDK 1.13 (1.13ED5776728, the PowerVR GE8320 of the Redmi 9C with
+ * the Android 11 vendor kernel driver), not 1.17. It started as img-pvr's DDK 1.11 port; 1.13
+ * has 1.17's bridge semantics (HWRT datasets, the "2" kicks without server syncs, 64-bit
+ * memory flags) in 1.11's wire format (fields in declaration order, packed). The bridge
+ * structs come from pvr_srv_bridge_ddk113.h, generated from that DDK's own headers. Handles and user pointers are 8 bytes on the wire whatever the client's
+ * word size (the kernel is 64-bit), so arrays of handles or pointers are widened to uint64_t
+ * before a call; that is what lets the same code run as an armv7 and an arm64 client. Where
+ * the Mesa interface asks for something 1.11 does not have, the function says so.
+ */
+
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
 #include <xf86drm.h>
 
+#include "fw-api/pvr_rogue_fwif_ddk111.h"
 #include "fw-api/pvr_rogue_fwif_shared.h"
+#include "pvr_device_info.h"
 #include "pvr_macros.h"
 #include "pvr_srv.h"
 #include "pvr_srv_bridge.h"
+#include "pvr_srv_bridge_ddk113.h"
 #include "pvr_types.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "vk_log.h"
 
+/* Deadline for a 1.13 firmware context. Mesa passes UINT32_MAX for "no limit".
+ * The 1.13 firmware treats 0 as an already expired deadline: every job that
+ * runs longer than its watchdog interval is reset as "Guilty Overrun" and the
+ * render ends half done. The kernel clamps the value to its maximum workload
+ * deadline (30 s or 60 s), so ask for that.
+ */
+#define DDK113_MAX_DEADLINE_MS 60000U
+
+static uint32_t ddk113_deadline_ms(uint32_t requested)
+{
+   if (requested == 0 || requested == UINT32_MAX)
+      return DDK113_MAX_DEADLINE_MS;
+   return requested;
+}
+
 #define vk_bridge_err(vk_err, bridge_func, bridge_ret)  \
    vk_errorf(NULL,                                      \
              vk_err,                                    \
-             "%s failed, PVR_SRV_ERROR: %d, Errno: %s", \
+             "%s failed, PVR_SRV_ERROR: %u, Errno: %s", \
              bridge_func,                               \
-             (bridge_ret).error,                        \
+             (bridge_ret).eError,                       \
              strerror(errno))
+
+/* A kernel handle as Mesa keeps it. Handles are small, but on a 32-bit client one that does
+ * not fit would be silently cut, so say it once. */
+static inline void *h_ptr(uint64_t h)
+{
+   if (sizeof(void *) < sizeof(uint64_t) && (h >> 32)) {
+      static bool warned;
+      if (!warned) {
+         warned = true;
+         mesa_loge("pvrsrvkm: kernel handle 0x%" PRIx64 " does not fit a pointer", h);
+      }
+   }
+   return (void *)(uintptr_t)h;
+}
+
+static inline uint64_t h64(const void *p)
+{
+   return (uint64_t)(uintptr_t)p;
+}
+
+/* An array of n handles or pointers as the kernel reads it: n uint64_t. */
+static uint64_t *widen(void *const *array, uint32_t n)
+{
+   if (!n || !array)
+      return NULL;
+   uint64_t *out = malloc(n * sizeof(uint64_t));
+   if (!out)
+      return NULL;
+   for (uint32_t i = 0; i < n; i++)
+      out[i] = h64(array[i]);
+   return out;
+}
+
+/* Packed client CCB sizes come as (initial log2, max log2) byte pairs. A max of 0 means "the
+ * kernel's default", and on 1.11 that default (from the vendor build config, 2^15 for transfer
+ * and compute) can be below Mesa's initial size, which the kernel rejects. Ask for at least the
+ * initial size instead. */
+static uint32_t ddk111_ccb_sizes(uint32_t packed, unsigned pairs)
+{
+   for (unsigned i = 0; i < pairs; i++) {
+      const unsigned shift = 16 * i;
+      const uint32_t size = (packed >> shift) & 0xff;
+      const uint32_t max = (packed >> (shift + 8)) & 0xff;
+
+      if (size && max < size)
+         packed = (packed & ~(0xffu << (shift + 8))) | (size << (shift + 8));
+   }
+   return packed;
+}
+
+/* 1.17's reset framework command has no flags word, so Mesa passes it with size 0. 1.11's
+ * (RGXFWIF_RF_CMD) starts with ui32Flags and the kernel cannot allocate a 0 byte framework
+ * buffer, so pass the flags word, 0: framework disabled. */
+static const uint32_t ddk111_rf_cmd_disabled;
+
+#define RF_CMD_SIZE(size) ((size) ? (size) : sizeof(ddk111_rf_cmd_disabled))
+#define RF_CMD(size, cmd) h64((size) ? (const void *)(cmd) : &ddk111_rf_cmd_disabled)
 
 static int pvr_srv_bridge_call(int fd,
                                uint8_t bridge_id,
@@ -63,7 +156,34 @@ static int pvr_srv_bridge_call(int fd,
       .out_data_size = output_buffer_size,
    };
 
+   static int trace = -1;
+   if (unlikely(trace < 0))
+      trace = getenv("PVR_BRIDGE_TRACE") != NULL;
+   struct timespec t0, t1;
+   if (unlikely(trace))
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+
    int ret = drmIoctl(fd, DRM_IOCTL_SRVKM_CMD, &cmd);
+
+   if (unlikely(trace)) {
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      fprintf(stderr, "BR %d %u %u %ld.%06ld %ld", (int)gettid(), bridge_id, function_id,
+              (long)t0.tv_sec, t0.tv_nsec / 1000,
+              (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000);
+      if (getenv("PVR_BRIDGE_TRACE")[0] == '2') {
+         void **fp = __builtin_frame_address(0);
+         for (int i = 0; i < 10 && fp; i++) {
+            void *lr = fp[1];
+            Dl_info di;
+            if (!lr || !dladdr(lr, &di))
+               break;
+            fprintf(stderr, " %s+0x%lx", strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname,
+                    (unsigned long)((char *)lr - (char *)di.dli_fbase));
+            fp = (void **)fp[0];
+         }
+      }
+      fprintf(stderr, "\n");
+   }
    if (unlikely(ret))
       return ret;
 
@@ -72,35 +192,47 @@ static int pvr_srv_bridge_call(int fd,
    return 0U;
 }
 
+#define CALL(fd, group, func, in, out) \
+   pvr_srv_bridge_call(fd, group, func, in, sizeof(*(in)), out, sizeof(*(out)))
+
+/* XCLIPSE: the RGX destroy calls answer RETRY in eError (not as the ioctl result) while the
+ * firmware still holds the object, and then the object stays alive. Giving up there is not
+ * safe on 1.11: its freelist keeps a bare pointer to our freelist PMR (no reference), so once
+ * we free that BO the next freelist reconstruction after a GPU recovery maps freed pages and
+ * the kernel panics. Retry until the kernel lets go; about 5 s, then report the error. */
+#define PVR_SRV_DESTROY_RETRIES 5000U
+
+#define CALL_DESTROY(fd, group, func, in, out)                          \
+   ({                                                                   \
+      int _result;                                                      \
+      uint32_t _tries = 0;                                              \
+      while (true) {                                                    \
+         (out)->eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;              \
+         _result = CALL(fd, group, func, in, out);                      \
+         if (_result || (out)->eError != PVR_SRV_ERROR_RETRY ||         \
+             ++_tries >= PVR_SRV_DESTROY_RETRIES)                       \
+            break;                                                      \
+         usleep(1000);                                                  \
+      }                                                                 \
+      _result;                                                          \
+   })
+
+/* 1.11 has no services init command on the DRM node: a connection is all it takes. */
 VkResult pvr_srv_init_module(int fd, enum pvr_srvkm_module_type module)
 {
-   struct drm_srvkm_init_data init_data = { .init_module = module };
-
-   int ret = drmIoctl(fd, DRM_IOCTL_SRVKM_INIT, &init_data);
-   if (unlikely(ret)) {
-      return vk_errorf(NULL,
-                       VK_ERROR_INITIALIZATION_FAILED,
-                       "DRM_IOCTL_SRVKM_INIT failed, Errno: %s",
-                       strerror(errno));
-   }
-
    return VK_SUCCESS;
 }
 
+/* 1.11's timelines live on /dev/pvr_sync, which can force a timeline to software-only but
+ * cannot create or advance software fences (pvr_fd_sync_kernel.h: RENAME and FORCE_SW_ONLY
+ * only). The software fence calls fail; pvr_srv_sync exports a signaled sync as -1 instead. */
 VkResult pvr_srv_set_timeline_sw_only(int sw_timeline_fd)
 {
-   int ret;
-
-   assert(sw_timeline_fd >= 0);
-
-   ret = drmIoctl(sw_timeline_fd, DRM_IOCTL_SRVKM_SYNC_FORCE_SW_ONLY_CMD, NULL);
-
-   if (unlikely(ret < 0)) {
-      return vk_errorf(
-         NULL,
-         VK_ERROR_OUT_OF_HOST_MEMORY,
-         "DRM_IOCTL_SRVKM_SYNC_FORCE_SW_ONLY_CMD failed, Errno: %s",
-         strerror(errno));
+   if (ioctl(sw_timeline_fd, _IO('W', 5)) < 0) {
+      return vk_errorf(NULL,
+                       VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "PVR_SYNC_IOC_FORCE_SW_ONLY failed, Errno: %s",
+                       strerror(errno));
    }
 
    return VK_SUCCESS;
@@ -110,140 +242,69 @@ VkResult pvr_srv_create_sw_fence(int sw_timeline_fd,
                                  int *new_fence_fd,
                                  uint64_t *sync_pt_idx)
 {
-   struct drm_srvkm_sw_sync_create_fence_data data = { .name[0] = '\0' };
-   int ret;
-
-   assert(sw_timeline_fd >= 0);
-   assert(new_fence_fd != NULL);
-
-   ret =
-      drmIoctl(sw_timeline_fd, DRM_IOCTL_SRVKM_SW_SYNC_CREATE_FENCE_CMD, &data);
-
-   if (unlikely(ret < 0)) {
-      return vk_errorf(
-         NULL,
-         VK_ERROR_OUT_OF_HOST_MEMORY,
-         "DRM_IOCTL_SRVKM_SW_SYNC_CREATE_FENCE_CMD failed, Errno: %s",
-         strerror(errno));
-   }
-
-   *new_fence_fd = data.fence;
-   if (sync_pt_idx)
-      *sync_pt_idx = data.sync_pt_idx;
-
-   return VK_SUCCESS;
+   return vk_errorf(NULL,
+                    VK_ERROR_FEATURE_NOT_PRESENT,
+                    "services 1.13 has no software fences");
 }
 
 VkResult pvr_srv_sw_sync_timeline_increment(int sw_timeline_fd,
                                             uint64_t *sync_pt_idx)
 {
-   struct drm_srvkm_sw_timeline_advance_data data = { 0 };
-   int ret;
-
-   assert(sw_timeline_fd >= 0);
-
-   ret = drmIoctl(sw_timeline_fd, DRM_IOCTL_SRVKM_SW_SYNC_INC_CMD, &data);
-
-   if (unlikely(ret < 0)) {
-      return vk_errorf(NULL,
-                       VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "DRM_IOCTL_SRVKM_SW_SYNC_INC_CMD failed, Errno: %s",
-                       strerror(errno));
-   }
-
-   if (sync_pt_idx)
-      *sync_pt_idx = data.sync_pt_idx;
-
-   return VK_SUCCESS;
+   return vk_errorf(NULL,
+                    VK_ERROR_FEATURE_NOT_PRESENT,
+                    "services 1.13 has no software fences");
 }
 
 VkResult pvr_srv_connection_create(int fd, uint64_t *const bvnc_out)
 {
-   struct pvr_srv_bridge_connect_cmd cmd = {
-      .flags = PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT,
-      .build_options = RGX_BUILD_OPTIONS,
-      .DDK_version = PVR_SRV_VERSION,
-      .DDK_build = PVR_SRV_VERSION_BUILD,
+   struct ddk113_in_connect in = {
+      .ui32Flags = PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT,
+      .ui32ClientBuildOptions = RGX_BUILD_OPTIONS,
+      .ui32ClientDDKVersion = PVR_SRV_VERSION,
+      .ui32ClientDDKBuild = PVR_SRV_VERSION_BUILD,
    };
+   struct ddk113_out_connect out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
 
-   /* Initialize ret.error to a default error */
-   struct pvr_srv_bridge_connect_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_SRVCORE,
-                                PVR_SRV_BRIDGE_SRVCORE_CONNECT,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_SRVCORE,
+                     DDK113_BRIDGE_SRVCORE_CONNECT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_SRVCORE_CONNECT",
-                           ret);
+                           out);
    }
 
-   *bvnc_out = ret.bvnc;
+   *bvnc_out = out.ui64PackedBvnc;
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_connection_destroy(int fd)
 {
-   /* Initialize ret.error to a default error */
-   struct pvr_srv_bridge_disconnect_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
+   struct ddk113_in_disconnect in = { 0 };
+   struct ddk113_out_disconnect out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
 
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_SRVCORE,
-                                PVR_SRV_BRIDGE_SRVCORE_DISCONNECT,
-                                NULL,
-                                0,
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
-      vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_SRVCORE_DISCONNECT", ret);
-   }
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_SRVCORE,
+                     DDK113_BRIDGE_SRVCORE_DISCONNECT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK)
+      vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_SRVCORE_DISCONNECT", out);
 }
 
+/* 1.11 has no multicore query: the GE8320 is one core with no multicore capabilities. */
 VkResult pvr_srv_get_multicore_info(int fd,
                                     uint32_t caps_size,
                                     uint64_t *caps,
                                     uint32_t *num_cores)
 {
-   struct pvr_srv_bridge_getmulticoreinfo_cmd cmd = {
-      .caps = caps,
-      .caps_size = caps_size,
-   };
-
-   struct pvr_srv_bridge_getmulticoreinfo_ret ret = {
-      .caps = caps,
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_SRVCORE,
-                                PVR_SRV_BRIDGE_SRVCORE_GETMULTICOREINFO,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
-      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
-                           "PVR_SRV_BRIDGE_SRVCORE_GETMULTICOREINFO",
-                           ret);
-   }
-
+   if (caps && caps_size)
+      memset(caps, 0, caps_size * sizeof(*caps));
    if (num_cores)
-      *num_cores = ret.num_cores;
+      *num_cores = 1;
 
    return VK_SUCCESS;
 }
@@ -254,118 +315,81 @@ VkResult pvr_srv_alloc_sync_primitive_block(int fd,
                                             uint32_t *const size_out,
                                             uint32_t *const addr_out)
 {
-   /* Initialize ret.error to a default error */
-   struct pvr_srv_bridge_alloc_sync_primitive_block_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   struct ddk113_in_allocsyncprimitiveblock in = { 0 };
+   struct ddk113_out_allocsyncprimitiveblock out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_SYNC,
-                                PVR_SRV_BRIDGE_SYNC_ALLOCSYNCPRIMITIVEBLOCK,
-                                NULL,
-                                0,
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_SYNC,
+                     DDK113_BRIDGE_SYNC_ALLOCSYNCPRIMITIVEBLOCK,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_SYNC_ALLOCSYNCPRIMITIVEBLOCK",
-                           ret);
+                           out);
    }
 
-   *handle_out = ret.handle;
-   *pmr_out = ret.pmr;
-   *size_out = ret.size;
-   *addr_out = ret.addr;
+   *handle_out = h_ptr(out.hSyncHandle);
+   *pmr_out = h_ptr(out.hhSyncPMR);
+   *size_out = out.ui32SyncPrimBlockSize;
+   *addr_out = out.ui32SyncPrimVAddr;
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_free_sync_primitive_block(int fd, void *handle)
 {
-   struct pvr_srv_bridge_free_sync_primitive_block_cmd cmd = {
-      .handle = handle,
+   struct ddk113_in_freesyncprimitiveblock in = { .hSyncHandle = h64(handle) };
+   struct ddk113_out_freesyncprimitiveblock out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   /* Initialize ret.error to a default error */
-   struct pvr_srv_bridge_free_sync_primitive_block_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_SYNC,
-                                PVR_SRV_BRIDGE_SYNC_FREESYNCPRIMITIVEBLOCK,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_SYNC,
+                     DDK113_BRIDGE_SYNC_FREESYNCPRIMITIVEBLOCK,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_UNKNOWN,
                     "PVR_SRV_BRIDGE_SYNC_FREESYNCPRIMITIVEBLOCK",
-                    ret);
+                    out);
    }
 }
 
 VkResult
 pvr_srv_set_sync_primitive(int fd, void *handle, uint32_t index, uint32_t value)
 {
-   struct pvr_srv_bridge_sync_prim_set_cmd cmd = {
-      .handle = handle,
-      .index = index,
-      .value = value,
+   struct ddk113_in_syncprimset in = {
+      .hSyncHandle = h64(handle),
+      .ui32Index = index,
+      .ui32Value = value,
    };
+   struct ddk113_out_syncprimset out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
 
-   struct pvr_srv_bridge_sync_prim_set_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_SYNC,
-                                PVR_SRV_BRIDGE_SYNC_SYNCPRIMSET,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
-      return vk_bridge_err(VK_ERROR_UNKNOWN,
-                           "PVR_SRV_BRIDGE_SYNC_SYNCPRIMSET",
-                           ret);
-   }
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_SYNC, DDK113_BRIDGE_SYNC_SYNCPRIMSET, &in, &out);
+   if (result || out.eError != PVR_SRV_OK)
+      return vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_SYNC_SYNCPRIMSET", out);
 
    return VK_SUCCESS;
 }
 
 VkResult pvr_srv_get_heap_count(int fd, uint32_t *const heap_count_out)
 {
-   struct pvr_srv_heap_count_cmd cmd = {
-      .heap_config_index = 0,
-   };
+   struct ddk113_in_heapcfgheapcount in = { .ui32HeapConfigIndex = 0 };
+   struct ddk113_out_heapcfgheapcount out = { .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED };
 
-   struct pvr_srv_heap_count_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_HEAPCFGHEAPCOUNT,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_HEAPCFGHEAPCOUNT, &in, &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_HEAPCFGHEAPCOUNT",
-                           ret);
+                           out);
    }
 
-   *heap_count_out = ret.heap_count;
+   *heap_count_out = out.ui32NumHeaps;
 
    return VK_SUCCESS;
 }
@@ -377,60 +401,42 @@ VkResult pvr_srv_int_heap_create(int fd,
                                  void *server_memctx,
                                  void **const server_heap_out)
 {
-   struct pvr_srv_devmem_int_heap_create_cmd cmd = {
-      .server_memctx = server_memctx,
-      .base_addr = base_address,
-      .size = size,
-      .log2_page_size = log2_page_size,
+   struct ddk113_in_devmemintheapcreate in = {
+      .hDevmemCtx = h64(server_memctx),
+      .sHeapBaseAddr = base_address.addr,
+      .uiHeapLength = size,
+      .ui32Log2DataPageSize = log2_page_size,
+   };
+   struct ddk113_out_devmemintheapcreate out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_devmem_int_heap_create_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_DEVMEMINTHEAPCREATE, &in, &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE",
-                           ret);
+                           out);
    }
 
-   *server_heap_out = ret.server_heap;
+   *server_heap_out = h_ptr(out.hDevmemHeapPtr);
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_int_heap_destroy(int fd, void *server_heap)
 {
-   struct pvr_srv_devmem_int_heap_destroy_cmd cmd = {
-      .server_heap = server_heap,
+   struct ddk113_in_devmemintheapdestroy in = { .hDevmemHeap = h64(server_heap) };
+   struct ddk113_out_devmemintheapdestroy out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_devmem_int_heap_destroy_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPDESTROY,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_DEVMEMINTHEAPDESTROY, &in, &out);
+   if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                     "PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPDESTROY",
-                    ret);
+                    out);
    }
 }
 
@@ -447,73 +453,64 @@ VkResult pvr_srv_get_heap_details(int fd,
                                   uint64_t *const reserved_size_out,
                                   uint32_t *const log2_page_size_out)
 {
-   struct pvr_srv_heap_cfg_details_cmd cmd = {
-      .heap_config_index = 0,
-      .heap_index = heap_index,
-      .buffer_size = buffer_size,
-      .buffer = buffer_out,
+   char name[PVR_SRV_DEVMEM_HEAPNAME_MAXLENGTH];
+   struct ddk113_in_heapcfgheapdetails in = {
+      .ui32HeapConfigIndex = 0,
+      .ui32HeapIndex = heap_index,
+      .ui32HeapNameBufSz = buffer_out ? buffer_size : sizeof(name),
+      .puiHeapNameOut = h64(buffer_out ? buffer_out : name),
+   };
+   struct ddk113_out_heapcfgheapdetails out = {
+      .puiHeapNameOut = in.puiHeapNameOut,
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_heap_cfg_details_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-      .buffer = buffer_out,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_HEAPCFGHEAPDETAILS, &in, &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS",
-                           ret);
+                           out);
    }
 
-   VG(VALGRIND_MAKE_MEM_DEFINED(buffer_out, buffer_size));
+   if (buffer_out)
+      VG(VALGRIND_MAKE_MEM_DEFINED(buffer_out, buffer_size));
 
    if (base_address_out)
-      *base_address_out = ret.base_addr;
+      *base_address_out = PVR_DEV_ADDR(out.sDevVAddrBase);
 
    if (size_out)
-      *size_out = ret.size;
+      *size_out = out.uiHeapLength;
 
-   if (reserved_size_out)
-      *reserved_size_out = ret.reserved_size;
+   /* Mesa places its static data (VDM sync and EOT programs, YUV CSC tables) in a carveout at
+    * the heap base. Where 1.13 reserves nothing, the first 64 KiB are claimed for it: every
+    * client heap is private to our memory context. */
+   if (reserved_size_out) {
+      *reserved_size_out = MAX2(out.uiReservedRegionLength,
+                                PVR_SRV_CARVEOUT_SIZE_GRANULARITY);
+   }
 
    if (log2_page_size_out)
-      *log2_page_size_out = ret.log2_page_size;
+      *log2_page_size_out = out.ui32Log2DataPageSizeOut;
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_int_ctx_destroy(int fd, void *server_memctx)
 {
-   struct pvr_srv_devmem_int_ctx_destroy_cmd cmd = {
-      .server_memctx = server_memctx,
+   struct ddk113_in_devmemintctxdestroy in = {
+      .hDevmemServerContext = h64(server_memctx),
+   };
+   struct ddk113_out_devmemintctxdestroy out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_devmem_int_ctx_destroy_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTCTXDESTROY,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_DEVMEMINTCTXDESTROY, &in, &out);
+   if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                     "PVR_SRV_BRIDGE_MM_DEVMEMINTCTXDESTROY",
-                    ret);
+                    out);
    }
 }
 
@@ -521,31 +518,21 @@ VkResult pvr_srv_int_ctx_create(int fd,
                                 void **const server_memctx_out,
                                 void **const server_memctx_data_out)
 {
-   struct pvr_srv_devmem_int_ctx_create_cmd cmd = {
-      .kernel_memory_ctx = false,
+   struct ddk113_in_devmemintctxcreate in = { .bbKernelMemoryCtx = false };
+   struct ddk113_out_devmemintctxcreate out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_devmem_int_ctx_create_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTCTXCREATE,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_DEVMEMINTCTXCREATE, &in, &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTCTXCREATE",
-                           ret);
+                           out);
    }
 
-   *server_memctx_out = ret.server_memctx;
-   *server_memctx_data_out = ret.server_memctx_data;
+   *server_memctx_out = h_ptr(out.hDevMemServerContext);
+   *server_memctx_data_out = h_ptr(out.hPrivData);
 
    return VK_SUCCESS;
 }
@@ -556,59 +543,47 @@ VkResult pvr_srv_int_reserve_addr(int fd,
                                   uint64_t size,
                                   void **const reservation_out)
 {
-   struct pvr_srv_devmem_int_reserve_range_cmd cmd = {
-      .server_heap = server_heap,
-      .addr = addr,
-      .size = size,
+   struct ddk113_in_devmemintreserverange in = {
+      .hDevmemServerHeap = h64(server_heap),
+      .sAddress = addr.addr,
+      .uiLength = size,
+   };
+   struct ddk113_out_devmemintreserverange out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_devmem_int_reserve_range_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGE,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_MM,
+                     DDK113_BRIDGE_MM_DEVMEMINTRESERVERANGE,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGE",
-                           ret);
+                           out);
    }
 
-   *reservation_out = ret.reservation;
+   *reservation_out = h_ptr(out.hReservation);
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_int_unreserve_addr(int fd, void *reservation)
 {
-   struct pvr_srv_bridge_in_devmem_int_unreserve_range_cmd cmd = {
-      .reservation = reservation,
+   struct ddk113_in_devmemintunreserverange in = { .hReservation = h64(reservation) };
+   struct ddk113_out_devmemintunreserverange out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_bridge_in_devmem_int_unreserve_range_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_MM,
+                     DDK113_BRIDGE_MM_DEVMEMINTUNRESERVERANGE,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                     "PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE",
-                    ret);
+                    out);
    }
 }
 
@@ -627,68 +602,49 @@ VkResult pvr_srv_alloc_pmr(int fd,
       strnlen(annotation, DEVMEM_ANNOTATION_MAX_LEN - 1) + 1;
    uint32_t mapping_table = 0;
 
-   struct pvr_srv_physmem_new_ram_backed_locked_pmr_cmd cmd = {
-      .size = size,
-      .block_size = block_size,
-      .phy_blocks = phy_blocks,
-      .virt_blocks = virt_blocks,
-      .mapping_table = &mapping_table,
-      .log2_page_size = log2_page_size,
-      .flags = flags,
-      .annotation_size = annotation_size,
-      .annotation = annotation,
-      .pid = pid,
-      .pdump_flags = 0x00000000U,
+   struct ddk113_in_physmemnewrambackedlockedpmr in = {
+      .uiSize = size,
+      .uiChunkSize = block_size,
+      .ui32NumPhysChunks = phy_blocks,
+      .ui32NumVirtChunks = virt_blocks,
+      .pui32MappingTable = h64(&mapping_table),
+      .ui32Log2PageSize = log2_page_size,
+      .uiFlags = flags,
+      .ui32AnnotationLength = annotation_size,
+      .puiAnnotation = h64(annotation),
+      .ui32PID = pid,
+   };
+   struct ddk113_out_physmemnewrambackedlockedpmr out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_physmem_new_ram_backed_locked_pmr_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_MM,
+                     DDK113_BRIDGE_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
                            "PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR",
-                           ret);
+                           out);
    }
 
-   *pmr_out = ret.pmr;
+   *pmr_out = h_ptr(out.hPMRPtr);
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_free_pmr(int fd, void *pmr)
 {
-   struct pvr_srv_pmr_unref_unlock_pmr_cmd cmd = {
-      .pmr = pmr,
+   struct ddk113_in_pmrunrefunlockpmr in = { .hPMR = h64(pmr) };
+   struct ddk113_out_pmrunrefunlockpmr out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_pmr_unref_unlock_pmr_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_PMRUNREFUNLOCKPMR,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
-      vk_bridge_err(VK_ERROR_UNKNOWN,
-                    "PVR_SRV_BRIDGE_MM_PMRUNREFUNLOCKPMR",
-                    ret);
-   }
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_PMRUNREFUNLOCKPMR, &in, &out);
+   if (result || out.eError != PVR_SRV_OK)
+      vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_MM_PMRUNREFUNLOCKPMR", out);
 }
 
 VkResult pvr_srv_int_map_pages(int fd,
@@ -699,32 +655,24 @@ VkResult pvr_srv_int_map_pages(int fd,
                                uint64_t flags,
                                pvr_dev_addr_t addr)
 {
-   struct pvr_srv_devmem_int_map_pages_cmd cmd = {
-      .reservation = reservation,
-      .pmr = pmr,
-      .page_count = page_count,
-      .page_offset = page_offset,
-      .flags = flags,
-      .addr = addr,
+   struct ddk113_in_devmemintmappages in = {
+      .hReservation = h64(reservation),
+      .hPMR = h64(pmr),
+      .ui32PageCount = page_count,
+      .ui32PhysicalPgOffset = page_offset,
+      .uiFlags = flags,
+      .sDevVAddr = addr.addr,
+   };
+   struct ddk113_out_devmemintmappages out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_devmem_int_map_pages_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPAGES,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_DEVMEMINTMAPPAGES, &in, &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPAGES",
-                           ret);
+                           out);
    }
 
    return VK_SUCCESS;
@@ -735,30 +683,19 @@ void pvr_srv_int_unmap_pages(int fd,
                              pvr_dev_addr_t dev_addr,
                              uint32_t page_count)
 {
-   struct pvr_srv_devmem_int_unmap_pages_cmd cmd = {
-      .reservation = reservation,
-      .dev_addr = dev_addr,
-      .page_count = page_count,
+   struct ddk113_in_devmemintunmappages in = {
+      .hReservation = h64(reservation),
+      .sDevVAddr = dev_addr.addr,
+      .ui32PageCount = page_count,
+   };
+   struct ddk113_out_devmemintunmappages out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_devmem_int_unmap_pages_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
-      vk_bridge_err(VK_ERROR_UNKNOWN,
-                    "PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES",
-                    ret);
-   }
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_DEVMEMINTUNMAPPAGES, &in, &out);
+   if (result || out.eError != PVR_SRV_OK)
+      vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES", out);
 }
 
 VkResult pvr_srv_int_map_pmr(int fd,
@@ -768,61 +705,40 @@ VkResult pvr_srv_int_map_pmr(int fd,
                              uint64_t flags,
                              void **const mapping_out)
 {
-   struct pvr_srv_devmem_int_map_pmr_cmd cmd = {
-      .server_heap = server_heap,
-      .reservation = reservation,
-      .pmr = pmr,
-      .flags = flags,
+   struct ddk113_in_devmemintmappmr in = {
+      .hDevmemServerHeap = h64(server_heap),
+      .hReservation = h64(reservation),
+      .hPMR = h64(pmr),
+      .uiMapFlags = flags,
+   };
+   struct ddk113_out_devmemintmappmr out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_devmem_int_map_pmr_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPMR,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_DEVMEMINTMAPPMR, &in, &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPMR",
-                           ret);
+                           out);
    }
 
-   *mapping_out = ret.mapping;
+   *mapping_out = h_ptr(out.hMapping);
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_int_unmap_pmr(int fd, void *mapping)
 {
-   struct pvr_srv_devmem_int_unmap_pmr_cmd cmd = {
-      .mapping = mapping,
+   struct ddk113_in_devmemintunmappmr in = { .hMapping = h64(mapping) };
+   struct ddk113_out_devmemintunmappmr out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_devmem_int_unmap_pmr_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPMR,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
-      vk_bridge_err(VK_ERROR_UNKNOWN,
-                    "PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPMR",
-                    ret);
-   }
+   int result =
+      CALL(fd, PVR_SRV_BRIDGE_MM, DDK113_BRIDGE_MM_DEVMEMINTUNMAPPMR, &in, &out);
+   if (result || out.eError != PVR_SRV_OK)
+      vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPMR", out);
 }
 
 VkResult pvr_srv_physmem_import_dmabuf(int fd,
@@ -832,69 +748,58 @@ VkResult pvr_srv_physmem_import_dmabuf(int fd,
                                        uint64_t *const size_out,
                                        uint64_t *const align_out)
 {
-   struct pvr_srv_phys_mem_import_dmabuf_cmd cmd = {
-      .buffer_fd = buffer_fd,
-      .flags = flags,
-      .name_size = 0,
-      .name = NULL,
+   struct ddk113_in_physmemimportdmabuf in = {
+      .ifd = buffer_fd,
+      .uiFlags = flags,
+      .ui32NameSize = 0,
+      .puiName = 0,
+   };
+   struct ddk113_out_physmemimportdmabuf out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_phys_mem_import_dmabuf_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_DMABUF,
-                                PVR_SRV_BRIDGE_DMABUF_PHYSMEMIMPORTDMABUF,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_DMABUF,
+                     DDK113_BRIDGE_DMABUF_PHYSMEMIMPORTDMABUF,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INVALID_EXTERNAL_HANDLE,
                            "PVR_SRV_BRIDGE_DMABUF_PHYSMEMIMPORTDMABUF",
-                           ret);
+                           out);
    }
 
-   *pmr_out = ret.pmr;
-   *size_out = ret.size;
-   *align_out = ret.align;
+   *pmr_out = h_ptr(out.hPMRPtr);
+   *size_out = out.uiSize;
+   *align_out = out.sAlign;
 
    return VK_SUCCESS;
 }
 
 VkResult pvr_srv_physmem_export_dmabuf(int fd, void *pmr, int *const fd_out)
 {
-   struct pvr_srv_phys_mem_export_dmabuf_cmd cmd = {
-      .pmr = pmr,
+   struct ddk113_in_physmemexportdmabuf in = { .hPMR = h64(pmr) };
+   struct ddk113_out_physmemexportdmabuf out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_phys_mem_export_dmabuf_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_DMABUF,
-                                PVR_SRV_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_DMABUF,
+                     DDK113_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_OUT_OF_HOST_MEMORY,
                            "PVR_SRV_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF",
-                           ret);
+                           out);
    }
 
-   *fd_out = ret.fd;
+   *fd_out = out.iFd;
 
    return VK_SUCCESS;
 }
 
+/* 1.13 has no robustness address here. */
 VkResult pvr_srv_rgx_create_transfer_context(int fd,
                                              uint32_t priority,
                                              uint32_t reset_framework_cmd_size,
@@ -907,72 +812,62 @@ VkResult pvr_srv_rgx_create_transfer_context(int fd,
                                              void **const usc_pmr_out,
                                              void **const transfer_context_out)
 {
-   struct pvr_srv_rgx_create_transfer_context_cmd cmd = {
-      .robustness_address = robustness_address,
-      .priority = priority,
-      .reset_framework_cmd_size = reset_framework_cmd_size,
-      .reset_framework_cmd = reset_framework_cmd,
-      .priv_data = priv_data,
-      .packed_ccb_size_u8888 = packed_ccb_size_u8888,
-      .context_flags = context_flags,
+   struct ddk113_in_rgxcreatetransfercontext in = {
+      .ui32Priority = priority,
+      .ui32FrameworkCmdize = RF_CMD_SIZE(reset_framework_cmd_size),
+      .psFrameworkCmd = RF_CMD(reset_framework_cmd_size, reset_framework_cmd),
+      .hPrivData = h64(priv_data),
+      .ui32PackedCCBSizeU8888 = ddk111_ccb_sizes(packed_ccb_size_u8888, 2),
+      .ui32ContextFlags = context_flags,
+   };
+   struct ddk113_out_rgxcreatetransfercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_create_transfer_context_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXTQ,
-                                PVR_SRV_BRIDGE_RGXTQ_RGXCREATETRANSFERCONTEXT,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTQ,
+                     DDK113_BRIDGE_RGXTQ_RGXCREATETRANSFERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_RGXTQ_RGXCREATETRANSFERCONTEXT",
-                           ret);
+                           out);
    }
 
    if (cli_pmr_out)
-      *cli_pmr_out = ret.cli_pmr_mem;
+      *cli_pmr_out = h_ptr(out.hCLIPMRMem);
 
    if (usc_pmr_out)
-      *usc_pmr_out = ret.usc_pmr_mem;
+      *usc_pmr_out = h_ptr(out.hUSCPMRMem);
 
-   *transfer_context_out = ret.transfer_context;
+   *transfer_context_out = h_ptr(out.hTransferContext);
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_rgx_destroy_transfer_context(int fd, void *transfer_context)
 {
-   struct pvr_srv_rgx_destroy_transfer_context_cmd cmd = {
-      .transfer_context = transfer_context,
+   struct ddk113_in_rgxdestroytransfercontext in = {
+      .hTransferContext = h64(transfer_context),
+   };
+   struct ddk113_out_rgxdestroytransfercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_destroy_transfer_context_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXTQ,
-                                PVR_SRV_BRIDGE_RGXTQ_RGXDESTROYTRANSFERCONTEXT,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXTQ,
+                     DDK113_BRIDGE_RGXTQ_RGXDESTROYTRANSFERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_UNKNOWN,
                     "PVR_SRV_BRIDGE_RGXTQ_RGXDESTROYTRANSFERCONTEXT",
-                    ret);
+                    out);
    }
 }
 
+/* 1.13 also takes a cache-op sequence number. */
 VkResult pvr_srv_rgx_submit_transfer2(int fd,
                                       void *transfer_context,
                                       uint32_t prepare_count,
@@ -994,58 +889,93 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
                                       int32_t *const update_fence_2d_out,
                                       int32_t *const update_fence_3d_out)
 {
-   struct pvr_srv_rgx_submit_transfer2_cmd cmd = {
-      .transfer_context = transfer_context,
-      .client_update_count = client_update_count,
-      .cmd_size = cmd_size,
-      .sync_pmr_flags = sync_pmr_flags,
-      .tq_prepare_flags = tq_prepare_flags,
-      .update_sync_offset = update_sync_offset,
-      .update_value = update_value,
-      .fw_command = fw_command,
-      .update_fence_name = update_fence_name,
-      .sync_pmrs = sync_pmrs,
-      .update_ufo_sync_prim_block = update_ufo_sync_prim_block,
-      .update_timeline_2d = update_timeline_2d,
-      .update_timeline_3d = update_timeline_3d,
-      .check_fence = check_fence,
-      .ext_job_ref = ext_job_ref,
-      .prepare_count = prepare_count,
-      .sync_pmr_count = sync_pmr_count,
+   VkResult vk_result = VK_SUCCESS;
+   uint64_t *update_blocks = calloc(prepare_count, sizeof(uint64_t));
+   uint64_t *update_offsets = calloc(prepare_count, sizeof(uint64_t));
+   uint64_t *update_values = calloc(prepare_count, sizeof(uint64_t));
+   uint64_t *commands = calloc(prepare_count, sizeof(uint64_t));
+   uint64_t **blocks = calloc(prepare_count, sizeof(uint64_t *));
+   uint64_t *pmrs = widen(sync_pmrs, sync_pmr_count);
+
+   if (!update_blocks || !update_offsets ||
+       !update_values || !commands || !blocks || (sync_pmr_count && !pmrs)) {
+      vk_result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto out_free;
+   }
+
+   for (uint32_t i = 0; i < prepare_count; i++) {
+      blocks[i] = widen(update_ufo_sync_prim_block[i], client_update_count[i]);
+      if (client_update_count[i] && !blocks[i]) {
+         vk_result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto out_free;
+      }
+      update_blocks[i] = h64(blocks[i]);
+      update_offsets[i] = h64(update_sync_offset[i]);
+      update_values[i] = h64(update_value[i]);
+      commands[i] = h64(fw_command[i]);
+   }
+
+   struct ddk113_in_rgxsubmittransfer2 in = {
+      .hTransferContext = h64(transfer_context),
+      .ui32ClientCacheOpSeqNum = 0,
+      .ui32PrepareCount = prepare_count,
+      .pui32ClientUpdateCount = h64(client_update_count),
+      .phUpdateUFOSyncPrimBlock = h64(update_blocks),
+      .pui32UpdateSyncOffset = h64(update_offsets),
+      .pui32UpdateValue = h64(update_values),
+      .hCheckFenceFD = check_fence,
+      .h2DUpdateTimeline = update_timeline_2d,
+      .h3DUpdateTimeline = update_timeline_3d,
+      .puiUpdateFenceName = h64(update_fence_name),
+      .pui32CommandSize = h64(cmd_size),
+      .pui8FWCommand = h64(commands),
+      .pui32TQPrepareFlags = h64(tq_prepare_flags),
+      .ui32ExtJobRef = ext_job_ref,
+      .ui32SyncPMRCount = sync_pmr_count,
+      .pui32SyncPMRFlags = h64(sync_pmr_flags),
+      .phSyncPMRs = h64(pmrs),
+   };
+   struct ddk113_out_rgxsubmittransfer2 out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_submit_transfer2_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXTQ,
-                                PVR_SRV_BRIDGE_RGXTQ_RGXSUBMITTRANSFER2,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTQ,
+                     DDK113_BRIDGE_RGXTQ_RGXSUBMITTRANSFER2,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       /* There is no 'retry' VkResult, so treat it as VK_NOT_READY instead. */
-      if (result == PVR_SRV_ERROR_RETRY || ret.error == PVR_SRV_ERROR_RETRY)
-         return VK_NOT_READY;
-
-      return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                           "PVR_SRV_BRIDGE_RGXTQ_RGXSUBMITTRANSFER2",
-                           ret);
+      if (result == PVR_SRV_ERROR_RETRY || out.eError == PVR_SRV_ERROR_RETRY)
+         vk_result = VK_NOT_READY;
+      else
+         vk_result = vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                   "PVR_SRV_BRIDGE_RGXTQ_RGXSUBMITTRANSFER",
+                                   out);
+      goto out_free;
    }
 
    if (update_fence_2d_out)
-      *update_fence_2d_out = ret.update_fence_2d;
+      *update_fence_2d_out = out.h2DUpdateFence;
 
    if (update_fence_3d_out)
-      *update_fence_3d_out = ret.update_fence_3d;
+      *update_fence_3d_out = out.h3DUpdateFence;
 
-   return VK_SUCCESS;
+out_free:
+   for (uint32_t i = 0; blocks && i < prepare_count; i++)
+      free(blocks[i]);
+   free(blocks);
+   free(commands);
+   free(update_values);
+   free(update_offsets);
+   free(update_blocks);
+   free(pmrs);
+   return vk_result;
 }
 
+/* The caller passes Mesa's 1.17 static compute state (rogue_fwif_static_computecontext_state);
+ * 1.13's RGXFWIF_CDM_REGISTERS_CSWITCH has the context state base address in front (1.17
+ * moved it into the kick command). */
 VkResult
 pvr_srv_rgx_create_compute_context(int fd,
                                    uint32_t priority,
@@ -1060,69 +990,73 @@ pvr_srv_rgx_create_compute_context(int fd,
                                    uint32_t max_deadline_ms,
                                    void **const compute_context_out)
 {
-   struct pvr_srv_rgx_create_compute_context_cmd cmd = {
-      .priority = priority,
-      .reset_framework_cmd_size = reset_framework_cmd_size,
-      .reset_framework_cmd = reset_framework_cmd,
-      .priv_data = priv_data,
-      .static_compute_context_state_size = static_compute_context_state_size,
-      .static_compute_context_state = static_compute_context_state,
-      .packed_ccb_size = packed_ccb_size,
-      .context_flags = context_flags,
-      .robustness_address = robustness_address,
-      .max_deadline_ms = max_deadline_ms,
+   const struct rogue_fwif_static_computecontext_state *state117 =
+      (const void *)static_compute_context_state;
+   struct ddk113_fwif_static_computecontext_state state = { 0 };
+
+   assert(static_compute_context_state_size == sizeof(*state117));
+   state.ctx_switch_regs.cdm_context_pds0 = state117->ctx_switch_regs.cdm_context_pds0;
+   state.ctx_switch_regs.cdm_context_pds1 = state117->ctx_switch_regs.cdm_context_pds1;
+   state.ctx_switch_regs.cdm_terminate_pds = state117->ctx_switch_regs.cdm_terminate_pds;
+   state.ctx_switch_regs.cdm_terminate_pds1 = state117->ctx_switch_regs.cdm_terminate_pds1;
+   state.ctx_switch_regs.cdm_resume_pds0 = state117->ctx_switch_regs.cdm_resume_pds0;
+   state.ctx_switch_regs.cdm_context_pds0_b = state117->ctx_switch_regs.cdm_context_pds0_b;
+   state.ctx_switch_regs.cdm_resume_pds0_b = state117->ctx_switch_regs.cdm_resume_pds0_b;
+
+   struct ddk113_in_rgxcreatecomputecontext in = {
+      .ui32Priority = priority,
+      .ui32FrameworkCmdize = RF_CMD_SIZE(reset_framework_cmd_size),
+      .psFrameworkCmd = RF_CMD(reset_framework_cmd_size, reset_framework_cmd),
+      .hPrivData = h64(priv_data),
+      .ui32StaticComputeContextStateSize = sizeof(state),
+      .psStaticComputeContextState = h64(&state),
+      .ui32PackedCCBSizeU88 = ddk111_ccb_sizes(packed_ccb_size, 1),
+      .ui32ContextFlags = context_flags,
+      .ui64RobustnessAddress = robustness_address,
+      .ui32MaxDeadlineMS = ddk113_deadline_ms(max_deadline_ms),
+   };
+   struct ddk113_out_rgxcreatecomputecontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_create_compute_context_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXCMP,
-                                PVR_SRV_BRIDGE_RGXCMP_RGXCREATECOMPUTECONTEXT,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXCMP,
+                     DDK113_BRIDGE_RGXCMP_RGXCREATECOMPUTECONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_RGXCMP_RGXCREATECOMPUTECONTEXT",
-                           ret);
+                           out);
    }
 
-   *compute_context_out = ret.compute_context;
+   *compute_context_out = h_ptr(out.hComputeContext);
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context)
 {
-   struct pvr_srv_rgx_destroy_compute_context_cmd cmd = {
-      .compute_context = compute_context,
+   struct ddk113_in_rgxdestroycomputecontext in = {
+      .hComputeContext = h64(compute_context),
+   };
+   struct ddk113_out_rgxdestroycomputecontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_destroy_compute_context_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXCMP,
-                                PVR_SRV_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXCMP,
+                     DDK113_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_UNKNOWN,
                     "PVR_SRV_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT",
-                    ret);
+                    out);
    }
 }
 
+/* 1.13's compute kick takes no sync PMRs. */
 VkResult pvr_srv_rgx_kick_compute2(int fd,
                                    void *compute_context,
                                    uint32_t client_update_count,
@@ -1144,53 +1078,59 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
                                    char *update_fence_name,
                                    int32_t *const update_fence_out)
 {
-   struct pvr_srv_rgx_kick_cdm2_cmd cmd = {
-      .max_deadline_us = max_deadline_us,
-      .compute_context = compute_context,
-      .client_update_offset = client_update_offset,
-      .client_update_value = client_update_value,
-      .sync_pmr_flags = sync_pmr_flags,
-      .cdm_cmd = cdm_cmd,
-      .update_fence_name = update_fence_name,
-      .client_update_ufo_sync_prim_block = client_update_ufo_sync_prim_block,
-      .sync_pmrs = sync_pmrs,
-      .check_fence = check_fence,
-      .update_timeline = update_timeline,
-      .client_update_count = client_update_count,
-      .cmd_size = cmd_size,
-      .ext_job_ref = ext_job_ref,
-      .num_work_groups = num_work_groups,
-      .num_work_items = num_work_items,
-      .pdump_flags = pdump_flags,
-      .sync_pmr_count = sync_pmr_count,
+   uint64_t *blocks =
+      widen(client_update_ufo_sync_prim_block, client_update_count);
+   if (client_update_count && !blocks)
+      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct ddk113_in_rgxkickcdm2 in = {
+      .hComputeContext = h64(compute_context),
+      .ui32ClientCacheOpSeqNum = 0,
+      .ui32ClientUpdateCount = client_update_count,
+      .phClientUpdateUFOSyncPrimBlock = h64(blocks),
+      .pui32ClientUpdateOffset = h64(client_update_offset),
+      .pui32ClientUpdateValue = h64(client_update_value),
+      .hCheckFenceFd = check_fence,
+      .hUpdateTimeline = update_timeline,
+      .puiUpdateFenceName = h64(update_fence_name),
+      .ui32CmdSize = cmd_size,
+      .psDMCmd = h64(cdm_cmd),
+      .ui32PDumpFlags = pdump_flags,
+      .ui32ExtJobRef = ext_job_ref,
+      .ui32NumOfWorkgroups = num_work_groups,
+      .ui32NumOfWorkitems = num_work_items,
+      .ui64DeadlineInus = max_deadline_us,
+   };
+   struct ddk113_out_rgxkickcdm2 out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_kick_cdm2_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXCMP,
-                                PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM2,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXCMP,
+                     DDK113_BRIDGE_RGXCMP_RGXKICKCDM2,
+                     &in,
+                     &out);
+   free(blocks);
+   if (result || out.eError != PVR_SRV_OK) {
       /* There is no 'retry' VkResult, so treat it as VK_NOT_READY instead. */
-      if (result == PVR_SRV_ERROR_RETRY || ret.error == PVR_SRV_ERROR_RETRY)
+      if (result == PVR_SRV_ERROR_RETRY || out.eError == PVR_SRV_ERROR_RETRY)
          return VK_NOT_READY;
 
       return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                           "PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM2",
-                           ret);
+                           "PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM",
+                           out);
    }
 
-   *update_fence_out = ret.update_fence;
+   *update_fence_out = out.hUpdateFence;
 
    return VK_SUCCESS;
+}
+
+/* 1.13 creates the two render target datas of a dataset in one call, like 1.17, and the kernel
+ * writes their firmware addresses into the kick commands itself. */
+uint32_t pvr_srv_rgx_hwrt_data_fw_addr(void *hwrt_data)
+{
+   return 0;
 }
 
 VkResult
@@ -1223,89 +1163,79 @@ pvr_srv_rgx_create_hwrt_dataset(int fd,
                                 uint16_t max_rts,
                                 void **hwrt_dataset_out)
 {
-   /* Note that hwrt_dataset_out is passed in the cmd struct which the kernel
-    * writes to. There's also a hwrt_dataset in the ret struct but we're not
-    * going to use it since it's the same.
-    */
-   struct pvr_srv_rgx_create_hwrt_dataset_cmd cmd = {
-      .flipped_multi_sample_ctl = flipped_multi_sample_ctl,
-      .multi_sample_ctl = multi_sample_ctl,
-      .macrotile_array_dev_addrs = macrotile_array_dev_addrs,
-      .pm_mlist_dev_addrs = pm_mlist_dev_addrs,
-      .rtc_dev_addrs = rtc_dev_addrs,
-      .rgn_header_dev_addrs = rgn_header_dev_addrs,
-      .tail_ptrs_dev_addrs = tail_ptrs_dev_addrs,
-      .vheap_table_dev_adds = vheap_table_dev_adds,
-      .hwrt_dataset = hwrt_dataset_out,
-      .free_lists = free_lists,
-      .isp_merge_lower_x = isp_merge_lower_x,
-      .isp_merge_lower_y = isp_merge_lower_y,
-      .isp_merge_scale_x = isp_merge_scale_x,
-      .isp_merge_scale_y = isp_merge_scale_y,
-      .isp_merge_upper_x = isp_merge_upper_x,
-      .isp_merge_upper_y = isp_merge_upper_y,
-      .isp_mtile_size = isp_mtile_size,
-      .mtile_stride = mtile_stride,
-      .ppp_screen = ppp_screen,
-      .rgn_header_size = rgn_header_size,
-      .te_aa = te_aa,
-      .te_mtile1 = te_mtile1,
-      .te_mtile2 = te_mtile2,
-      .te_screen = te_screen,
-      .tpc_size = tpc_size,
-      .tpc_stride = tpc_stride,
-      .max_rts = max_rts,
+   /* RGXFW_MAX_FREELISTS = 2: local, then global. */
+   uint64_t fl[2] = { h64(free_lists[0]), h64(free_lists[1]) };
+
+   STATIC_ASSERT(ROGUE_FWIF_NUM_RTDATAS == 2);
+
+   struct ddk113_in_rgxcreatehwrtdataset in = {
+      .ssVHeapTableDevVAddr = vheap_table_dev_adds[0].addr,
+      .sPMMlistDevVAddr0 = pm_mlist_dev_addrs[0].addr,
+      .sPMMlistDevVAddr1 = pm_mlist_dev_addrs[1].addr,
+      .phapsFreeLists = h64(fl),
+      .ui32PPPScreen = ppp_screen,
+      .ui64MultiSampleCtl = multi_sample_ctl,
+      .ui64FlippedMultiSampleCtl = flipped_multi_sample_ctl,
+      .ui32TPCStride = tpc_stride,
+      .sTailPtrsDevVAddr = tail_ptrs_dev_addrs[0].addr,
+      .ui32TPCSize = tpc_size,
+      .ui32TEScreen = te_screen,
+      .ui32TEAA = te_aa,
+      .ui32TEMTILE1 = te_mtile1,
+      .ui32TEMTILE2 = te_mtile2,
+      .ui32MTileStride = mtile_stride,
+      .ui32ui32ISPMergeLowerX = isp_merge_lower_x,
+      .ui32ui32ISPMergeLowerY = isp_merge_lower_y,
+      .ui32ui32ISPMergeUpperX = isp_merge_upper_x,
+      .ui32ui32ISPMergeUpperY = isp_merge_upper_y,
+      .ui32ui32ISPMergeScaleX = isp_merge_scale_x,
+      .ui32ui32ISPMergeScaleY = isp_merge_scale_y,
+      .ssMacrotileArrayDevVAddr0 = macrotile_array_dev_addrs[0].addr,
+      .ssMacrotileArrayDevVAddr1 = macrotile_array_dev_addrs[1].addr,
+      .ssRgnHeaderDevVAddr0 = rgn_header_dev_addrs[0].addr,
+      .ssRgnHeaderDevVAddr1 = rgn_header_dev_addrs[1].addr,
+      .ssRTCDevVAddr = rtc_dev_addrs[0].addr,
+      .ui64uiRgnHeaderSize = rgn_header_size,
+      .ui32ui32ISPMtileSize = isp_mtile_size,
+      .ui16MaxRTs = max_rts,
+   };
+   struct ddk113_out_rgxcreatehwrtdataset out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_create_hwrt_dataset_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXTA3D,
-                                PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEHWRTDATASET,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     DDK113_BRIDGE_RGXTA3D_RGXCREATEHWRTDATASET,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEHWRTDATASET",
-                           ret);
+                           out);
    }
 
-   VG(VALGRIND_MAKE_MEM_DEFINED(cmd.hwrt_dataset,
-                                sizeof(*cmd.hwrt_dataset) *
-                                   ROGUE_FWIF_NUM_RTDATAS));
+   hwrt_dataset_out[0] = h_ptr(out.hKmHwRTDataSet0);
+   hwrt_dataset_out[1] = h_ptr(out.hKmHwRTDataSet1);
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_rgx_destroy_hwrt_dataset(int fd, void *hwrt_dataset)
 {
-   struct pvr_srv_rgx_destroy_hwrt_dataset_cmd cmd = {
-      .hwrt_dataset = hwrt_dataset,
+   struct ddk113_in_rgxdestroyhwrtdataset in = { .hKmHwRTDataSet = h64(hwrt_dataset) };
+   struct ddk113_out_rgxdestroyhwrtdataset out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_destroy_hwrt_dataset_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXTA3D,
-                                PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYHWRTDATASET,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL_DESTROY(fd,
+                             PVR_SRV_BRIDGE_RGXTA3D,
+                             DDK113_BRIDGE_RGXTA3D_RGXDESTROYHWRTDATASET,
+                             &in,
+                             &out);
+   if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                     "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYHWRTDATASET",
-                    ret);
+                    out);
    }
 }
 
@@ -1322,77 +1252,60 @@ VkResult pvr_srv_rgx_create_free_list(int fd,
                                       uint64_t pmr_offset,
                                       void **const cleanup_cookie_out)
 {
-   struct pvr_srv_rgx_create_free_list_cmd cmd = {
-      .free_list_dev_addr = free_list_dev_addr,
-      .pmr_offset = pmr_offset,
-      .mem_ctx_priv_data = mem_ctx_priv_data,
-      .free_list_pmr = free_list_pmr,
-      .global_free_list = global_free_list,
-      .free_list_check = free_list_check,
-      .grow_free_list_pages = grow_free_list_pages,
-      .grow_param_threshold = grow_param_threshold,
-      .init_free_list_pages = init_free_list_pages,
-      .max_free_list_pages = max_free_list_pages,
+   struct ddk113_in_rgxcreatefreelist in = {
+      .hMemCtxPrivData = h64(mem_ctx_priv_data),
+      .ui32MaxFLPages = max_free_list_pages,
+      .ui32InitFLPages = init_free_list_pages,
+      .ui32GrowFLPages = grow_free_list_pages,
+      .ui32GrowParamThreshold = grow_param_threshold,
+      .hsGlobalFreeList = h64(global_free_list),
+      .bbFreeListCheck = free_list_check,
+      .spsFreeListDevVAddr = free_list_dev_addr.addr,
+      .hsFreeListPMR = h64(free_list_pmr),
+      .uiPMROffset = pmr_offset,
+   };
+   struct ddk113_out_rgxcreatefreelist out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_create_free_list_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXTA3D,
-                                PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEFREELIST,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     DDK113_BRIDGE_RGXTA3D_RGXCREATEFREELIST,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEFREELIST",
-                           ret);
+                           out);
    }
 
-   *cleanup_cookie_out = ret.cleanup_cookie;
+   *cleanup_cookie_out = h_ptr(out.hCleanupCookie);
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_rgx_destroy_free_list(int fd, void *cleanup_cookie)
 {
-   struct pvr_srv_rgx_destroy_free_list_cmd cmd = {
-      .cleanup_cookie = cleanup_cookie,
+   struct ddk113_in_rgxdestroyfreelist in = { .hCleanupCookie = h64(cleanup_cookie) };
+   struct ddk113_out_rgxdestroyfreelist out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_destroy_free_list_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
+   int result = CALL_DESTROY(fd,
+                             PVR_SRV_BRIDGE_RGXTA3D,
+                             DDK113_BRIDGE_RGXTA3D_RGXDESTROYFREELIST,
+                             &in,
+                             &out);
 
-   int result;
-
-   /* FIXME: Do we want to propagate the retry error up the call chain so that
-    * we can do something better than busy wait or is the expectation that we
-    * should never get into this situation because the driver doesn't attempt
-    * to free any resources while they're in use?
-    */
-   do {
-      result = pvr_srv_bridge_call(fd,
-                                   PVR_SRV_BRIDGE_RGXTA3D,
-                                   PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYFREELIST,
-                                   &cmd,
-                                   sizeof(cmd),
-                                   &ret,
-                                   sizeof(ret));
-   } while (result == PVR_SRV_ERROR_RETRY);
-
-   if (result || ret.error != PVR_SRV_OK) {
+   if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_UNKNOWN,
                     "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYFREELIST",
-                    ret);
+                    out);
    }
 }
 
+/* The caller passes Mesa's 1.17 static render state; 1.13's is one RGXFWIF_TAREGISTERS_CSWITCH
+ * (rgx_fwif_shared.h). 1.13 has no call stack depth. */
 VkResult
 pvr_srv_rgx_create_render_context(int fd,
                                   uint32_t priority,
@@ -1410,72 +1323,87 @@ pvr_srv_rgx_create_render_context(int fd,
                                   uint32_t max_frag_deadline_ms,
                                   void **const render_context_out)
 {
-   struct pvr_srv_rgx_create_render_context_cmd cmd = {
-      .priority = priority,
-      .vdm_callstack_addr = vdm_callstack_addr,
-      .call_stack_depth = call_stack_depth,
-      .reset_framework_cmd_size = reset_framework_cmd_size,
-      .reset_framework_cmd = reset_framework_cmd,
-      .priv_data = priv_data,
-      .static_render_context_state_size = static_render_context_state_size,
-      .static_render_context_state = static_render_context_state,
-      .packed_ccb_size = packed_ccb_size,
-      .context_flags = context_flags,
-      .robustness_address = robustness_address,
-      .max_ta_deadline_ms = max_geom_deadline_ms,
-      .max_3d_deadline_ms = max_frag_deadline_ms,
+   const struct rogue_fwif_static_rendercontext_state *state117 =
+      (const void *)static_render_context_state;
+   const struct rogue_fwif_ta_regs_cswitch *regs117 = &state117->ctx_switch_geom_regs[0];
+   struct ddk113_fwif_static_rendercontext_state state = {
+      .ctx_switch_regs = {
+         .vdm_context_state_base_addr = regs117->vdm_context_state_base_addr,
+         .vdm_context_state_resume_addr = regs117->vdm_context_state_resume_addr,
+         .ta_context_state_base_addr = regs117->ta_context_state_base_addr,
+      },
    };
 
-   struct pvr_srv_rgx_create_render_context_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXTA3D,
-                                PVR_SRV_BRIDGE_RGXTA3D_RGXCREATERENDERCONTEXT,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
-      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
-                           "PVR_SRV_BRIDGE_RGXTA3D_RGXCREATERENDERCONTEXT",
-                           ret);
+   assert(static_render_context_state_size == sizeof(*state117));
+   for (uint32_t i = 0; i < ARRAY_SIZE(state.ctx_switch_regs.ta_state); i++) {
+      state.ctx_switch_regs.ta_state[i].vdm_context_store_task0 =
+         regs117->ta_state[i].vdm_context_store_task0;
+      state.ctx_switch_regs.ta_state[i].vdm_context_store_task1 =
+         regs117->ta_state[i].vdm_context_store_task1;
+      state.ctx_switch_regs.ta_state[i].vdm_context_store_task2 =
+         regs117->ta_state[i].vdm_context_store_task2;
+      state.ctx_switch_regs.ta_state[i].vdm_context_resume_task0 =
+         regs117->ta_state[i].vdm_context_resume_task0;
+      state.ctx_switch_regs.ta_state[i].vdm_context_resume_task1 =
+         regs117->ta_state[i].vdm_context_resume_task1;
+      state.ctx_switch_regs.ta_state[i].vdm_context_resume_task2 =
+         regs117->ta_state[i].vdm_context_resume_task2;
    }
 
-   *render_context_out = ret.render_context;
+   struct ddk113_in_rgxcreaterendercontext in = {
+      .ui32Priority = priority,
+      .sVDMCallStackAddr = vdm_callstack_addr.addr,
+      .ui32FrameworkCmdSize = RF_CMD_SIZE(reset_framework_cmd_size),
+      .psFrameworkCmd = RF_CMD(reset_framework_cmd_size, reset_framework_cmd),
+      .hPrivData = h64(priv_data),
+      .ui32StaticRenderContextStateSize = sizeof(state),
+      .psStaticRenderContextState = h64(&state),
+      .ui32PackedCCBSizeU8888 = ddk111_ccb_sizes(packed_ccb_size, 2),
+      .ui32ContextFlags = context_flags,
+      .ui64RobustnessAddress = robustness_address,
+      .ui32MaxTADeadlineMS = ddk113_deadline_ms(max_geom_deadline_ms),
+      .ui32Max3DDeadlineMS = ddk113_deadline_ms(max_frag_deadline_ms),
+   };
+   struct ddk113_out_rgxcreaterendercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     DDK113_BRIDGE_RGXTA3D_RGXCREATERENDERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_RGXTA3D_RGXCREATERENDERCONTEXT",
+                           out);
+   }
+
+   *render_context_out = h_ptr(out.hRenderContext);
 
    return VK_SUCCESS;
 }
 
 void pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
 {
-   struct pvr_srv_rgx_destroy_render_context_cmd cmd = {
-      .render_context = render_context,
+   struct ddk113_in_rgxdestroyrendercontext in = { .hCleanupCookie = h64(render_context) };
+   struct ddk113_out_rgxdestroyrendercontext out = {
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   struct pvr_srv_rgx_destroy_render_context_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXTA3D,
-                                PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
+   int result = CALL_DESTROY(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     DDK113_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_UNKNOWN,
-                    "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTORYRENDERCONTEXT",
-                    ret);
+                    "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT",
+                    out);
    }
 }
 
+/* 1.13 also takes a cache-op sequence number. */
 VkResult pvr_srv_rgx_kick_render2(int fd,
                                   void *render_ctx,
                                   uint32_t client_geom_fence_count,
@@ -1525,81 +1453,100 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
                                   uint32_t num_mrts,
                                   uint64_t deadline)
 {
-   struct pvr_srv_rgx_kick_ta3d2_cmd cmd = {
-      .deadline = deadline,
-      .hw_rt_dataset = hw_rt_dataset,
-      .msaa_scratch_buffer = msaa_scratch_buffer,
-      .pr_fence_ufo_sync_prim_block = pr_fence_ufo_sync_prim_block,
-      .render_ctx = render_ctx,
-      .zs_buffer = zs_buffer,
-      .client_3d_update_sync_offset = client_frag_update_sync_offset,
-      .client_3d_update_value = client_frag_update_value,
-      .client_ta_fence_sync_offset = client_geom_fence_sync_offset,
-      .client_ta_fence_value = client_geom_fence_value,
-      .client_ta_update_sync_offset = client_geom_update_sync_offset,
-      .client_ta_update_value = client_geom_update_value,
-      .sync_pmr_flags = sync_pmr_flags,
-      .cmd_3d = cmd_frag,
-      .cmd_3d_pr = cmd_frag_pr,
-      .cmd_ta = cmd_geom,
-      .update_fence_name = update_fence_name,
-      .update_fence_name_3d = update_fence_name_frag,
-      .client_3d_update_sync_prim_block = client_frag_update_sync_prim_block,
-      .client_ta_fence_sync_prim_block = client_geom_fence_sync_prim_block,
-      .client_ta_update_sync_prim_block = client_geom_update_sync_prim_block,
-      .sync_pmrs = sync_pmrs,
-      .abort = abort,
-      .kick_3d = kick_frag,
-      .kick_pr = kick_pr,
-      .kick_ta = kick_geom,
-      .check_fence = check_fence,
-      .check_fence_3d = check_fence_frag,
-      .update_timeline = update_timeline,
-      .update_timeline_3d = update_timeline_frag,
-      .cmd_3d_size = cmd_frag_size,
-      .cmd_3d_pr_size = cmd_frag_pr_size,
-      .client_3d_update_count = client_frag_update_count,
-      .client_ta_fence_count = client_geom_fence_count,
-      .client_ta_update_count = client_geom_update_count,
-      .ext_job_ref = ext_job_ref,
-      .client_pr_fence_ufo_sync_offset = client_pr_fence_ufo_sync_offset,
-      .client_pr_fence_value = client_pr_fence_value,
-      .num_draw_calls = num_draw_calls,
-      .num_indices = num_indices,
-      .num_mrts = num_mrts,
-      .pdump_flags = pdump_flags,
-      .render_target_size = render_target_size,
-      .sync_pmr_count = sync_pmr_count,
-      .cmd_ta_size = cmd_geom_size,
-   };
+   VkResult vk_result = VK_SUCCESS;
+   uint64_t *ta_fence_blocks =
+      widen(client_geom_fence_sync_prim_block, client_geom_fence_count);
+   uint64_t *ta_update_blocks =
+      widen(client_geom_update_sync_prim_block, client_geom_update_count);
+   uint64_t *frag_update_blocks =
+      widen(client_frag_update_sync_prim_block, client_frag_update_count);
+   uint64_t *pmrs = widen(sync_pmrs, sync_pmr_count);
 
-   struct pvr_srv_rgx_kick_ta3d2_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-      .update_fence = -1,
-      .update_fence_3d = -1,
-   };
-
-   int result;
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXTA3D,
-                                PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
-      /* There is no 'retry' VkResult, so treat it as VK_NOT_READY instead. */
-      if (result == PVR_SRV_ERROR_RETRY || ret.error == PVR_SRV_ERROR_RETRY)
-         return VK_NOT_READY;
-
-      return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                           "PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2",
-                           ret);
+   if ((client_geom_fence_count && !ta_fence_blocks) ||
+       (client_geom_update_count && !ta_update_blocks) ||
+       (client_frag_update_count && !frag_update_blocks) ||
+       (sync_pmr_count && !pmrs)) {
+      vk_result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto out_free;
    }
 
-   *update_fence_out = ret.update_fence;
-   *update_fence_frag_out = ret.update_fence_3d;
+   struct ddk113_in_rgxkickta3d2 in = {
+      .hRenderContext = h64(render_ctx),
+      .ui32ClientCacheOpSeqNum = 0,
+      .ui32ClientTAFenceCount = client_geom_fence_count,
+      .phClientTAFenceSyncPrimBlock = h64(ta_fence_blocks),
+      .pui32ClientTAFenceSyncOffset = h64(client_geom_fence_sync_offset),
+      .pui32ClientTAFenceValue = h64(client_geom_fence_value),
+      .ui32ClientTAUpdateCount = client_geom_update_count,
+      .phClientTAUpdateSyncPrimBlock = h64(ta_update_blocks),
+      .pui32ClientTAUpdateSyncOffset = h64(client_geom_update_sync_offset),
+      .pui32ClientTAUpdateValue = h64(client_geom_update_value),
+      .ui32Client3DUpdateCount = client_frag_update_count,
+      .phClient3DUpdateSyncPrimBlock = h64(frag_update_blocks),
+      .pui32Client3DUpdateSyncOffset = h64(client_frag_update_sync_offset),
+      .pui32Client3DUpdateValue = h64(client_frag_update_value),
+      .hPRFenceUFOSyncPrimBlock = h64(pr_fence_ufo_sync_prim_block),
+      .ui32FRFenceUFOSyncOffset = client_pr_fence_ufo_sync_offset,
+      .ui32FRFenceValue = client_pr_fence_value,
+      .hCheckFence = check_fence,
+      .hUpdateTimeline = update_timeline,
+      .puiUpdateFenceName = h64(update_fence_name),
+      .hCheckFence3D = check_fence_frag,
+      .hUpdateTimeline3D = update_timeline_frag,
+      .puiUpdateFenceName3D = h64(update_fence_name_frag),
+      .ui32TACmdSize = cmd_geom_size,
+      .psTACmd = h64(cmd_geom),
+      .ui323DPRCmdSize = cmd_frag_pr_size,
+      .ps3DPRCmd = h64(cmd_frag_pr),
+      .ui323DCmdSize = cmd_frag_size,
+      .ps3DCmd = h64(cmd_frag),
+      .ui32ExtJobRef = ext_job_ref,
+      .bbKickTA = kick_geom,
+      .bbKickPR = kick_pr,
+      .bbKick3D = kick_frag,
+      .bbAbort = abort,
+      .ui32PDumpFlags = pdump_flags,
+      .hKMHWRTDataSet = h64(hw_rt_dataset),
+      .hZSBuffer = h64(zs_buffer),
+      .hMSAAScratchBuffer = h64(msaa_scratch_buffer),
+      .ui32SyncPMRCount = sync_pmr_count,
+      .pui32SyncPMRFlags = h64(sync_pmr_flags),
+      .phSyncPMRs = h64(pmrs),
+      .ui32RenderTargetSize = render_target_size,
+      .ui32NumberOfDrawCalls = num_draw_calls,
+      .ui32NumberOfIndices = num_indices,
+      .ui32NumberOfMRTs = num_mrts,
+      .ui64Deadline = deadline,
+   };
+   struct ddk113_out_rgxkickta3d2 out = {
+      .hUpdateFence = -1,
+      .hUpdateFence3D = -1,
+      .eError = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
 
-   return VK_SUCCESS;
+   int result = CALL(fd,
+                     PVR_SRV_BRIDGE_RGXTA3D,
+                     DDK113_BRIDGE_RGXTA3D_RGXKICKTA3D2,
+                     &in,
+                     &out);
+   if (result || out.eError != PVR_SRV_OK) {
+      /* There is no 'retry' VkResult, so treat it as VK_NOT_READY instead. */
+      if (result == PVR_SRV_ERROR_RETRY || out.eError == PVR_SRV_ERROR_RETRY)
+         vk_result = VK_NOT_READY;
+      else
+         vk_result = vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                   "PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D",
+                                   out);
+      goto out_free;
+   }
+
+   *update_fence_out = out.hUpdateFence;
+   *update_fence_frag_out = out.hUpdateFence3D;
+
+out_free:
+   free(pmrs);
+   free(frag_update_blocks);
+   free(ta_update_blocks);
+   free(ta_fence_blocks);
+   return vk_result;
 }

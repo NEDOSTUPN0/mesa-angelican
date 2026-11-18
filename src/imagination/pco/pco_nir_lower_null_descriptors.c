@@ -10,10 +10,16 @@
 #include "compiler/nir/nir_builder.h"
 #include "pco_internal.h"
 
+struct lower_null_desc_state {
+   pco_nir_lower_null_descriptor_options options;
+   const pco_common_data *common;
+};
+
 static nir_def *get_is_null(nir_builder *b,
                             nir_instr *instr,
                             nir_def **def,
-                            pco_nir_lower_null_descriptor_options options)
+                            pco_nir_lower_null_descriptor_options options,
+                            const pco_common_data *common)
 {
    bool is_deref = false;
    *def = NULL;
@@ -37,6 +43,11 @@ static nir_def *get_is_null(nir_builder *b,
       case nir_intrinsic_get_ubo_size:
       case nir_intrinsic_load_ubo:
          if (!(options & pco_nir_lower_null_descriptor_ubo))
+            return NULL;
+
+         /* Promoted UBOs read zeros from the PDS DMA for null descriptors. */
+         if (intr->intrinsic == nir_intrinsic_load_ubo && common &&
+             pco_nir_ubo_is_promoted(common, intr))
             return NULL;
 
          break;
@@ -70,6 +81,21 @@ static nir_def *get_is_null(nir_builder *b,
          return NULL;
 
       nir_tex_instr *tex = nir_instr_as_tex(instr);
+
+      /* The driver writes the state of a zero-filled texture into null image
+       * descriptors, so sampling needs no guard; only the queries, which
+       * have to return zero, are checked.
+       */
+      switch (tex->op) {
+      case nir_texop_txs:
+      case nir_texop_query_levels:
+      case nir_texop_texture_samples:
+         break;
+
+      default:
+         return NULL;
+      }
+
       nir_def *deref_def = nir_get_tex_src(tex, nir_tex_src_texture_deref);
       if (!deref_def)
          return NULL;
@@ -83,11 +109,11 @@ static nir_def *get_is_null(nir_builder *b,
 
 static bool lower(nir_builder *b, nir_instr *instr, void *data)
 {
-   pco_nir_lower_null_descriptor_options *options = data;
+   const struct lower_null_desc_state *state = data;
    b->cursor = nir_before_instr(instr);
 
    nir_def *def;
-   nir_def *is_null = get_is_null(b, instr, &def, *options);
+   nir_def *is_null = get_is_null(b, instr, &def, state->options, state->common);
 
    if (!is_null)
       return false;
@@ -122,10 +148,16 @@ static bool lower(nir_builder *b, nir_instr *instr, void *data)
 
 bool pco_nir_lower_null_descriptors(
    nir_shader *shader,
-   pco_nir_lower_null_descriptor_options options)
+   pco_nir_lower_null_descriptor_options options,
+   const pco_common_data *common)
 {
+   struct lower_null_desc_state state = {
+      .options = options,
+      .common = common,
+   };
+
    return nir_shader_instructions_pass(shader,
                                        lower,
                                        nir_metadata_none,
-                                       &options);
+                                       &state);
 }

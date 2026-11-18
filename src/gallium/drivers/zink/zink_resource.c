@@ -2592,6 +2592,10 @@ zink_resource_from_handle(struct pipe_screen *pscreen,
       tc_buffer_disable_cpu_storage(pres);
    res->obj->immutable_handle = true;
    res->internal_format = whandle->format;
+   if (getenv("ZINK_DBG_IMPORT"))
+      mesa_logi("zink import: %ux%u exportable %d dmabuf %d tiling-linear %d",
+                pres->width0, pres->height0, res->obj->exportable,
+                res->obj->exportable_dmabuf, res->linear);
 
 #ifdef HAVE_LIBDRM
    if (screen->ro) {

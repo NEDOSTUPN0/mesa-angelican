@@ -26,7 +26,11 @@
 #include "pvr_pass.h"
 #include "pvr_sampler.h"
 #include "pvr_usc.h"
+#include "util/hash_table.h"
 #include "util/macros.h"
+#include "util/mesa-blake3.h"
+#include "util/simple_mtx.h"
+#include "util/u_debug.h"
 
 #define PVR_MAX_SAMPLE_COUNT 8
 
@@ -38,6 +42,111 @@
  * \param data Shader data.
  * \return The finalized PCO shader.
  */
+struct pvr_usc_cache_entry {
+   uint8_t key[BLAKE3_KEY_LEN];
+   mesa_shader_stage stage;
+   uint32_t aux[3];
+   pco_data data;
+   unsigned binary_size;
+   uint8_t binary[];
+};
+
+/* Internally generated shaders (EOT, load ops, ...) are requested for every
+ * render job / dynamic render pass although only a handful of variants exist
+ * (per render target for EOT). Building and compiling one costs more than a
+ * millisecond, so the binaries are cached, keyed by the generator inputs.
+ */
+#define PVR_USC_CACHE_MAX_ENTRIES 512
+
+static simple_mtx_t pvr_usc_cache_mtx = SIMPLE_MTX_INITIALIZER;
+static struct hash_table *pvr_usc_cache;
+
+static uint32_t pvr_usc_cache_key_hash(const void *key)
+{
+   uint32_t hash;
+   memcpy(&hash, key, sizeof(hash));
+   return hash;
+}
+
+static bool pvr_usc_cache_key_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, BLAKE3_KEY_LEN);
+}
+
+static bool pvr_usc_cache_enabled(void)
+{
+   static int enabled = -1;
+
+   if (enabled < 0)
+      enabled = !debug_get_bool_option("PVR_NO_USC_CACHE", false);
+
+   return enabled;
+}
+
+static pco_shader *pvr_usc_cache_lookup(pco_ctx *ctx,
+                                        const uint8_t key[BLAKE3_KEY_LEN],
+                                        uint32_t aux[3])
+{
+   pco_shader *shader = NULL;
+
+   simple_mtx_lock(&pvr_usc_cache_mtx);
+   if (pvr_usc_cache) {
+      struct hash_entry *he = _mesa_hash_table_search(pvr_usc_cache, key);
+      if (he) {
+         const struct pvr_usc_cache_entry *entry = he->data;
+         shader = pco_shader_from_binary(ctx,
+                                         entry->stage,
+                                         &entry->data,
+                                         entry->binary,
+                                         entry->binary_size,
+                                         NULL);
+         if (shader && aux)
+            memcpy(aux, entry->aux, sizeof(entry->aux));
+      }
+   }
+   simple_mtx_unlock(&pvr_usc_cache_mtx);
+
+   return shader;
+}
+
+static void pvr_usc_cache_store(const uint8_t key[BLAKE3_KEY_LEN],
+                                pco_shader *shader,
+                                const uint32_t aux[3])
+{
+   unsigned binary_size = pco_shader_binary_size(shader);
+
+   simple_mtx_lock(&pvr_usc_cache_mtx);
+   if (!pvr_usc_cache) {
+      pvr_usc_cache = _mesa_hash_table_create(NULL,
+                                              pvr_usc_cache_key_hash,
+                                              pvr_usc_cache_key_equal);
+   } else if (_mesa_hash_table_num_entries(pvr_usc_cache) >=
+              PVR_USC_CACHE_MAX_ENTRIES) {
+      /* The EOT variants follow the render target addresses, so the cache can
+       * grow with resource churn: start over once it gets large.
+       */
+      hash_table_foreach_remove (pvr_usc_cache, he)
+         free(he->data);
+   }
+
+   if (pvr_usc_cache && !_mesa_hash_table_search(pvr_usc_cache, key)) {
+      struct pvr_usc_cache_entry *entry = malloc(sizeof(*entry) + binary_size);
+      if (entry) {
+         memcpy(entry->key, key, BLAKE3_KEY_LEN);
+         entry->stage = MESA_SHADER_FRAGMENT;
+         if (aux)
+            memcpy(entry->aux, aux, sizeof(entry->aux));
+         else
+            memset(entry->aux, 0, sizeof(entry->aux));
+         entry->data = *pco_shader_data(shader);
+         entry->binary_size = binary_size;
+         memcpy(entry->binary, pco_shader_binary_data(shader), binary_size);
+         _mesa_hash_table_insert(pvr_usc_cache, entry->key, entry);
+      }
+   }
+   simple_mtx_unlock(&pvr_usc_cache_mtx);
+}
+
 static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_preprocess_nir(ctx, nir, data);
@@ -88,6 +197,42 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
                         struct pvr_eot_props *props,
                         const struct pvr_device_info *dev_info)
 {
+   const bool use_cache = pvr_usc_cache_enabled();
+   uint8_t cache_key[BLAKE3_KEY_LEN];
+
+   if (use_cache) {
+      static const char tag[] = "eot";
+      struct mesa_blake3 blake3_ctx;
+      uint32_t scalars[] = {
+         props->emit_count,
+         props->shared_words,
+         props->msaa_samples,
+         props->num_output_regs,
+      };
+
+      _mesa_blake3_init(&blake3_ctx);
+      _mesa_blake3_update(&blake3_ctx, tag, sizeof(tag));
+      _mesa_blake3_update(&blake3_ctx, scalars, sizeof(scalars));
+      if (props->shared_words) {
+         _mesa_blake3_update(&blake3_ctx,
+                             props->state_regs,
+                             sizeof(*props->state_regs) * props->emit_count);
+      } else {
+         _mesa_blake3_update(&blake3_ctx,
+                             props->state_words,
+                             sizeof(*props->state_words) * props->emit_count *
+                                ROGUE_NUM_PBESTATE_STATE_WORDS);
+      }
+      _mesa_blake3_update(&blake3_ctx,
+                          props->tile_buffer_addrs,
+                          sizeof(props->tile_buffer_addrs));
+      _mesa_blake3_final(&blake3_ctx, cache_key);
+
+      pco_shader *cached = pvr_usc_cache_lookup(ctx, cache_key, NULL);
+      if (cached)
+         return cached;
+   }
+
    nir_builder b =
       nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                      pco_nir_options(),
@@ -178,7 +323,11 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
    pco_data data = {
       .fs.uses.olchk_skip = true,
    };
-   return build_shader(ctx, b.shader, &data);
+   pco_shader *shader = build_shader(ctx, b.shader, &data);
+   if (use_cache && shader)
+      pvr_usc_cache_store(cache_key, shader, NULL);
+
+   return shader;
 }
 
 /**
@@ -1030,6 +1179,54 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
    const struct usc_mrt_setup *mrt_setup =
       load_op->clears_loads_state.mrt_setup;
 
+   const bool use_cache = pvr_usc_cache_enabled();
+   uint8_t cache_key[BLAKE3_KEY_LEN];
+
+   if (use_cache) {
+      static const char tag[] = "loadop";
+      struct mesa_blake3 blake3_ctx;
+      unsigned res_mask = rt_mask;
+      uint32_t scalars[] = {
+         load_op->clears_loads_state.rt_clear_mask,
+         load_op->clears_loads_state.rt_load_mask,
+         load_op->clears_loads_state.rt_2d_view_3d_mask,
+         load_op->clears_loads_state.unresolved_msaa_mask,
+         (uint32_t)load_op->clears_loads_state.depth_clear_to_reg,
+      };
+
+      if (depth_to_reg)
+         res_mask |= BITFIELD_BIT(load_op->clears_loads_state.depth_clear_to_reg);
+
+      _mesa_blake3_init(&blake3_ctx);
+      _mesa_blake3_update(&blake3_ctx, tag, sizeof(tag));
+      _mesa_blake3_update(&blake3_ctx, scalars, sizeof(scalars));
+      _mesa_blake3_update(&blake3_ctx,
+                          load_op->clears_loads_state.dest_vk_format,
+                          sizeof(load_op->clears_loads_state.dest_vk_format));
+      u_foreach_bit (rt_idx, res_mask) {
+         const struct usc_mrt_resource *res = &mrt_setup->mrt_resources[rt_idx];
+         uint32_t res_key[] = {
+            rt_idx,
+            res->type,
+            res->intermediate_size,
+            res->reg.output_reg,
+            res->reg.offset,
+         };
+
+         _mesa_blake3_update(&blake3_ctx, res_key, sizeof(res_key));
+      }
+      _mesa_blake3_final(&blake3_ctx, cache_key);
+
+      uint32_t aux[3];
+      pco_shader *cached = pvr_usc_cache_lookup(ctx, cache_key, aux);
+      if (cached) {
+         load_op->num_tile_buffers = aux[0];
+         load_op->const_shareds_count = aux[1];
+         load_op->shareds_count = aux[2];
+         return cached;
+      }
+   }
+
    pco_data data = { 0 };
    bool has_non_tile_buffer_stores = false;
 
@@ -1278,7 +1475,18 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
    load_op->const_shareds_count = shared_regs;
    load_op->shareds_count = shared_regs;
 
-   return build_shader(ctx, b.shader, &data);
+   pco_shader *shader = build_shader(ctx, b.shader, &data);
+   if (use_cache && shader) {
+      const uint32_t aux[3] = {
+         load_op->num_tile_buffers,
+         load_op->const_shareds_count,
+         load_op->shareds_count,
+      };
+
+      pvr_usc_cache_store(cache_key, shader, aux);
+   }
+
+   return shader;
 }
 
 pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,

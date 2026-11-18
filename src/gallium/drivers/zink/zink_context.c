@@ -66,6 +66,27 @@
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
 
+/* Debug: ZINK_RP_LOG=1 prints the load/store ops of every dynamic render pass. */
+static void
+zink_rp_log(struct zink_context *ctx)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = getenv("ZINK_RP_LOG") != NULL;
+   if (!enabled)
+      return;
+   const VkRenderingInfo *ri = &ctx->dynamic_fb.info;
+   fprintf(stderr, "zink rp %ux%u colors %u", ri->renderArea.extent.width,
+           ri->renderArea.extent.height, ri->colorAttachmentCount);
+   for (unsigned a = 0; a < ri->colorAttachmentCount; a++)
+      fprintf(stderr, " c%u load %d store %d", a, ri->pColorAttachments[a].loadOp,
+              ri->pColorAttachments[a].storeOp);
+   if (ri->pDepthAttachment)
+      fprintf(stderr, " z load %d store %d", ri->pDepthAttachment->loadOp,
+              ri->pDepthAttachment->storeOp);
+   fprintf(stderr, "\n");
+}
+
 static void
 update_tc_info(struct zink_context *ctx)
 {
@@ -3199,6 +3220,11 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
                ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             else
                ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+         } else {
+            /* Without tc info (e.g. zink_flush_clears sets blitting) don't
+             * keep a DONT_CARE left over from an earlier invalidated pass.
+             */
+            ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
          }
          if (ctx->dynamic_fb.attachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
             attachment_shadow_mask |= BITFIELD_BIT(i);
@@ -3230,6 +3256,9 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
                ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             else
                ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+         } else {
+            /* see the color attachments above */
+            ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
          }
 
          if (res->base.b.nr_samples > 1 && zink_debug & ZINK_DEBUG_PERFINFO) {
@@ -3575,6 +3604,7 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
    };
    ctx->dynamic_fb.info.pNext = ctx->transient_msrtss && has_msrtss ? &msrtss : NULL;
 
+   zink_rp_log(ctx);
    VKCTX(CmdBeginRendering)(ctx->bs->cmdbuf, &ctx->dynamic_fb.info);
    ctx->in_rp = true;
    ctx->can_promote_depth_op = ctx->fb_state.zsbuf.texture && ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -3725,7 +3755,8 @@ zink_batch_no_rp_safe(struct zink_context *ctx)
          }
       }
       if (zap) {
-         VKCTX(CmdBeginRendering)(ctx->bs->cmdbuf, &ctx->dynamic_fb.info);
+         zink_rp_log(ctx);
+   VKCTX(CmdBeginRendering)(ctx->bs->cmdbuf, &ctx->dynamic_fb.info);
          VKCTX(CmdEndRendering)(ctx->bs->cmdbuf);
       }
    }

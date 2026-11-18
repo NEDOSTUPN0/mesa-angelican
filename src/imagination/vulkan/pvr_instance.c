@@ -13,6 +13,9 @@
 #include "pvr_instance.h"
 
 #include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -171,6 +174,46 @@ out:
    return ret;
 }
 
+/* XCLIPSE: Android's SELinux policy hides the platform device's uevent in sysfs from apps, so
+ * drmGetDevices2() drops the GPU (libdrm cannot parse a platform device it cannot read). Fall back
+ * to the device nodes themselves: the first render node whose driver is ours, with the primary
+ * node of the same minor block. Only the node paths and bus type are filled in. */
+static drmDevice pvr_fallback_drm_device;
+static char pvr_fallback_render_path[32];
+static char pvr_fallback_primary_path[32];
+static char *pvr_fallback_nodes[DRM_NODE_MAX];
+
+static drmDevicePtr pvr_find_render_node_directly(void)
+{
+   for (int i = 0; i < 16; i++) {
+      drmDevice *const dev = &pvr_fallback_drm_device;
+
+      memset(dev, 0, sizeof(*dev));
+      memset(pvr_fallback_nodes, 0, sizeof(pvr_fallback_nodes));
+      snprintf(pvr_fallback_render_path,
+               sizeof(pvr_fallback_render_path),
+               "/dev/dri/renderD%d",
+               128 + i);
+      snprintf(pvr_fallback_primary_path,
+               sizeof(pvr_fallback_primary_path),
+               "/dev/dri/card%d",
+               i);
+      pvr_fallback_nodes[DRM_NODE_RENDER] = pvr_fallback_render_path;
+      pvr_fallback_nodes[DRM_NODE_PRIMARY] = pvr_fallback_primary_path;
+      dev->nodes = pvr_fallback_nodes;
+      dev->available_nodes = BITFIELD_BIT(DRM_NODE_RENDER);
+      dev->bustype = DRM_BUS_PLATFORM;
+
+      if (access(pvr_fallback_render_path, F_OK) != 0)
+         continue;
+
+      if (pvr_drm_device_is_compatible(dev))
+         return dev;
+   }
+
+   return NULL;
+}
+
 static VkResult
 pvr_physical_device_enumerate(struct vk_instance *const vk_instance)
 {
@@ -184,13 +227,18 @@ pvr_physical_device_enumerate(struct vk_instance *const vk_instance)
    int num_drm_devices = 0;
    VkResult result;
 
-   result = pvr_get_drm_devices(instance, NULL, 0, &num_drm_devices);
-   if (result != VK_SUCCESS)
-      goto out;
+   /* XCLIPSE: apps cannot list /dev/dri (readdir is denied), so drmGetDevices2() fails outright
+    * there while the render node itself still opens. Treat that like an empty list. */
+   num_drm_devices = MAX2(drmGetDevices2(0, NULL, 0), 0);
 
    if (num_drm_devices == 0) {
-      result = VK_SUCCESS;
-      goto out;
+      drm_render_device = pvr_find_render_node_directly();
+      if (!drm_render_device) {
+         result = VK_SUCCESS;
+         goto out;
+      }
+      drm_devices = NULL;
+      goto have_render_device;
    }
 
    drm_devices = vk_alloc(&vk_instance->alloc,
@@ -224,10 +272,15 @@ pvr_physical_device_enumerate(struct vk_instance *const vk_instance)
       break;
    }
 
+   if (!drm_render_device)
+      drm_render_device = pvr_find_render_node_directly();
+
    if (!drm_render_device) {
       result = VK_SUCCESS;
       goto out_free_drm_devices;
    }
+
+have_render_device:
 
    mesa_logd("Found compatible render device '%s'.",
              drm_render_device->nodes[DRM_NODE_RENDER]);
@@ -277,7 +330,9 @@ pvr_physical_device_enumerate(struct vk_instance *const vk_instance)
          drm_display_device
             ? drm_display_device->deviceinfo.platform->compatible
             : NULL,
-         drm_render_device->deviceinfo.platform->compatible);
+         drm_render_device->deviceinfo.platform
+         ? drm_render_device->deviceinfo.platform->compatible
+         : NULL);
    }
 
    list_add(&pdevice->vk.link, &vk_instance->physical_devices.list);
@@ -289,10 +344,12 @@ err_free_pdevice:
    vk_free(&vk_instance->alloc, pdevice);
 
 out_free_drm_devices:
-   drmFreeDevices(drm_devices, num_drm_devices);
+   if (drm_devices)
+      drmFreeDevices(drm_devices, num_drm_devices);
 
 out_free_drm_device_ptrs:
-   vk_free(&vk_instance->alloc, drm_devices);
+   if (drm_devices)
+      vk_free(&vk_instance->alloc, drm_devices);
 
 out:
    return result;

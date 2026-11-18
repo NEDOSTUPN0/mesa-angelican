@@ -1283,6 +1283,29 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    unsigned sh_index =
       fetch_resource_base_reg_packed(common, packed_desc, elem, &stride, &count, NULL, &is_inline_ubo);
 
+   if (intr->intrinsic == nir_intrinsic_load_ubo) {
+      /* UBO promoted to shared registers (pco_nir_promote_ubos). */
+      unsigned desc_set;
+      unsigned binding;
+      pco_unpack_desc(packed_desc, &desc_set, &binding);
+      if (desc_set < ARRAY_SIZE(common->desc_sets)) {
+         const pco_descriptor_set_data *desc_set_data =
+            &common->desc_sets[desc_set];
+         if (desc_set_data->bindings && binding < desc_set_data->binding_count &&
+             desc_set_data->bindings[binding].promoted.count) {
+            assert(!is_dynidx && !elem);
+            return trans_load_common_store(
+               tctx,
+               intr,
+               dest,
+               offset_src,
+               1,
+               false,
+               &desc_set_data->bindings[binding].promoted);
+         }
+      }
+   }
+
    if (is_inline_ubo) {
       /* Uniform blocks can't be arrayed. */
       assert(!is_dynidx && !elem);
@@ -2212,6 +2235,8 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    pco_instr_set_sb_mode(smp, sb_mode);
    pco_instr_set_array(smp, smp_flags.array);
    pco_instr_set_integer(smp, smp_flags.integer);
+   if (smp_flags.f16)
+      pco_instr_set_f16(smp, true);
 
    if (smp_flags.wrt)
       pco_instr_set_mcu_cache_mode_st(smp, get_st_cache_mode(intr, tctx));
@@ -2578,6 +2603,37 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_tiled_offset_pco:
       instr = trans_load_tiled_offset(tctx, intr, dest);
       break;
+
+   case nir_intrinsic_sop_blend_pco: {
+      gl_frag_result location = nir_intrinsic_io_semantics(intr).location;
+      const pco_range *range = &tctx->shader->data.fs.outputs[location];
+      assert(range->count == 1);
+      assert(nir_intrinsic_base(intr) == PCO_SOP_BLEND_PREMUL_OVER);
+
+      pco_ref pixout = pco_ref_hwreg(range->start, PCO_REG_CLASS_PIXOUT);
+      pco_ref f16 = pco_ref_new_ssa(tctx->func, 32, 2);
+      pco_ref chan[4];
+      for (unsigned c = 0; c < 4; c++) {
+         chan[c] = pco_ref_new_ssa32(tctx->func);
+         pco_comp(&tctx->b, chan[c], src[0], pco_ref_val16(c));
+      }
+      pco_sopconv(&tctx->b, f16, chan[0], chan[1], chan[2], chan[3]);
+      instr = pco_sopblend(&tctx->b, pixout, f16, .olchk = tctx->olchk);
+      break;
+   }
+
+   case nir_intrinsic_sop_blend_texmul_pco: {
+      gl_frag_result location = nir_intrinsic_io_semantics(intr).location;
+      const pco_range *range = &tctx->shader->data.fs.outputs[location];
+      assert(range->count == 1);
+      assert(nir_intrinsic_base(intr) == PCO_SOP_BLEND_PREMUL_OVER);
+
+      pco_ref pixout = pco_ref_hwreg(range->start, PCO_REG_CLASS_PIXOUT);
+      pco_ref f16 = pco_ref_new_ssa(tctx->func, 32, 2);
+      pco_sopconvmul(&tctx->b, f16, src[0], src[1], src[2], src[3], src[4]);
+      instr = pco_sopblend(&tctx->b, pixout, f16, .olchk = tctx->olchk);
+      break;
+   }
 
    case nir_intrinsic_frag_store_pco: {
       unsigned base = nir_intrinsic_base(intr);

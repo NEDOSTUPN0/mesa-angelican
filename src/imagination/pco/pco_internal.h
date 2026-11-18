@@ -155,12 +155,17 @@ typedef struct _pco_phi_src {
 } pco_phi_src;
 
 /** PCO instruction group. */
+#define PCO_SOP_INSTR_BYTES 14
+
 typedef struct _pco_igrp {
    struct list_head link; /** Node in pco_block::instrs. */
    pco_block *parent_block; /** Basic block containing the igrp. */
    pco_func *parent_func; /** Parent function. */
 
    pco_instr *instrs[_PCO_OP_PHASE_COUNT]; /** Instruction/group list. */
+
+   /** Raw F16SOP instruction bytes (sopconv/sopblend), or NULL. */
+   const uint8_t *sop;
 
    /** Instruction group header. */
    struct {
@@ -1792,7 +1797,8 @@ typedef union PACKED _pco_smp_flags {
       bool array : 1;
       bool integer : 1;
       bool wrt : 1;
-      unsigned pad : 2;
+      bool f16 : 1;
+      unsigned pad : 1;
    };
 
    uint16_t _;
@@ -1828,7 +1834,7 @@ bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
 bool pco_nir_lower_io(nir_shader *shader, pco_data *data);
-bool pco_nir_lower_sample_mask_out(nir_shader *shader);
+bool pco_nir_lower_sample_mask_out(nir_shader *shader, bool add_check);
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
 bool pco_nir_lower_subgroups(nir_shader *shader);
 bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
@@ -1855,7 +1861,11 @@ typedef enum {
 
 bool pco_nir_lower_null_descriptors(
    nir_shader *shader,
-   pco_nir_lower_null_descriptor_options options);
+   pco_nir_lower_null_descriptor_options options,
+   const pco_common_data *common);
+
+bool pco_nir_ubo_is_promoted(const pco_common_data *common,
+                             const nir_intrinsic_instr *intr);
 
 /**
  * \brief Returns the PCO bits for a bit size.

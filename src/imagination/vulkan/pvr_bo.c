@@ -110,6 +110,10 @@ VkResult pvr_bo_store_create(struct pvr_device *device)
 {
    struct pvr_bo_store *store;
 
+   simple_mtx_init(&device->bo_cache_mtx, mtx_plain);
+   list_inithead(&device->bo_cache);
+   device->bo_cache_count = 0;
+
    if (!PVR_IS_DEBUG_SET(TRACK_BOS)) {
       device->bo_store = NULL;
       return VK_SUCCESS;
@@ -131,9 +135,18 @@ VkResult pvr_bo_store_create(struct pvr_device *device)
    return VK_SUCCESS;
 }
 
+static void pvr_bo_destroy(struct pvr_device *device, struct pvr_bo *pvr_bo);
+
 void pvr_bo_store_destroy(struct pvr_device *device)
 {
    struct pvr_bo_store *store = device->bo_store;
+
+   list_for_each_entry_safe (struct pvr_bo, bo, &device->bo_cache, cache_link) {
+      list_del(&bo->cache_link);
+      pvr_bo_destroy(device, bo);
+   }
+   device->bo_cache_count = 0;
+   simple_mtx_destroy(&device->bo_cache_mtx);
 
    if (likely(!store))
       return;
@@ -348,6 +361,28 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    struct pvr_bo *pvr_bo;
    VkResult result;
 
+   if (flags & PVR_BO_ALLOC_FLAG_REUSABLE) {
+      pvr_bo = NULL;
+      simple_mtx_lock(&device->bo_cache_mtx);
+      list_for_each_entry (struct pvr_bo, bo, &device->bo_cache, cache_link) {
+         if (bo->cache_heap == heap && bo->cache_size == size &&
+             bo->cache_alignment == alignment && bo->cache_flags == flags) {
+            list_del(&bo->cache_link);
+            device->bo_cache_count--;
+            pvr_bo = bo;
+            break;
+         }
+      }
+      simple_mtx_unlock(&device->bo_cache_mtx);
+
+      if (pvr_bo) {
+         pvr_bo->ref_count = 1;
+         pvr_bo_store_insert(device->bo_store, pvr_bo);
+         *pvr_bo_out = pvr_bo;
+         return VK_SUCCESS;
+      }
+   }
+
    pvr_bo = pvr_bo_alloc_bo(device);
    if (!pvr_bo) {
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -380,6 +415,11 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    result = device->ws->ops->vma_map(pvr_bo->vma, pvr_bo->bo, 0, size, NULL);
    if (result != VK_SUCCESS)
       goto err_heap_free;
+
+   pvr_bo->cache_heap = heap;
+   pvr_bo->cache_size = size;
+   pvr_bo->cache_alignment = alignment;
+   pvr_bo->cache_flags = (flags & PVR_BO_ALLOC_FLAG_REUSABLE) ? flags : 0;
 
    pvr_bo_store_insert(device->bo_store, pvr_bo);
    *pvr_bo_out = pvr_bo;
@@ -475,11 +515,33 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
    if (!p_atomic_dec_zero(&pvr_bo->ref_count))
       return;
 
+   pvr_bo_store_remove(device->bo_store, pvr_bo);
+
+   if (pvr_bo->cache_flags) {
+      struct pvr_bo *evict = NULL;
+
+      simple_mtx_lock(&device->bo_cache_mtx);
+      list_add(&pvr_bo->cache_link, &device->bo_cache);
+      if (++device->bo_cache_count > 64) {
+         evict = list_last_entry(&device->bo_cache, struct pvr_bo, cache_link);
+         list_del(&evict->cache_link);
+         device->bo_cache_count--;
+      }
+      simple_mtx_unlock(&device->bo_cache_mtx);
+
+      if (evict)
+         pvr_bo_destroy(device, evict);
+      return;
+   }
+
+   pvr_bo_destroy(device, pvr_bo);
+}
+
+static void pvr_bo_destroy(struct pvr_device *device, struct pvr_bo *pvr_bo)
+{
 #if defined(HAVE_VALGRIND)
    vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
 #endif /* defined(HAVE_VALGRIND) */
-
-   pvr_bo_store_remove(device->bo_store, pvr_bo);
 
    device->ws->ops->vma_unmap(pvr_bo->vma);
    device->ws->ops->heap_free(pvr_bo->vma);

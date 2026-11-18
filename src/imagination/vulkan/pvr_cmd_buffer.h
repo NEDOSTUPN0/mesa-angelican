@@ -500,6 +500,14 @@ struct pvr_cmd_buffer_state {
 
    struct pvr_push_constants push_consts[PVR_STAGE_ALLOCATION_COUNT];
 
+   /* XCLIPSE: spill and scratch memory is indexed by the hardware instance slot, so every draw
+    * in a command buffer can share one buffer of each. Allocating them per draw kept one
+    * buffer per draw alive until reset (192 KiB each on the GE8320) and ran the device out
+    * of memory while Minecraft loaded. Both live in bo_list.
+    */
+   struct pvr_suballoc_bo *spill_bo;
+   struct pvr_suballoc_bo *scratch_bo;
+
    VkFormat depth_format;
 
    struct {

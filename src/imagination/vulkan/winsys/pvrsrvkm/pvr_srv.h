@@ -48,8 +48,12 @@
 #define PVR_SRV_RGNHDR_BRN_63142_HEAP_IDENT "RgnHdr BRN63142"
 #define PVR_SRV_TRANSFER_3D_HEAP_IDENT "TQ3DParameters"
 #define PVR_SRV_USCCODE_HEAP_IDENT "USC Code"
-#define PVR_SRV_VISIBILITY_TEST_HEAP_IDENT "Visibility Test"
+/* XCLIPSE: DDK 1.11 calls it "VisTest" (RGX_VISTEST_HEAP_IDENT in rgx_heaps.h). */
+#define PVR_SRV_VISIBILITY_TEST_HEAP_IDENT "VisTest"
 
+/* DDK 1.13 has the 1.14+ scheme: the firmware finds the static programs and tables at fixed
+ * offsets in the reserved region at the base of each heap (vendor commands carry no addresses
+ * for them, see device-info/pvr-captures). Offsets as in the first upstream driver (1.14). */
 #define FWIF_PDS_HEAP_TOTAL_BYTES 4096
 #define FWIF_PDS_HEAP_VDM_SYNC_OFFSET_BYTES 0
 #define FWIF_PDS_HEAP_EOT_OFFSET_BYTES 128
@@ -95,7 +99,16 @@ struct pvr_srv_winsys {
    struct pvr_winsys_vma *general_vma;
 
    struct pvr_srv_sync_prim_ctx sync_prim_ctx;
+
+   /* Freed heap allocations whose MMU reservation is kept for reuse. */
+   pthread_mutex_t vma_cache_lock;
+   struct pvr_srv_winsys_vma *vma_cache[64];
+   uint32_t vma_cache_count;
+   uint64_t vma_cache_bytes;
 };
+
+struct pvr_srv_winsys_vma;
+void pvr_srv_winsys_vma_cache_flush(struct pvr_srv_winsys *srv_ws);
 
 /*******************************************
     helper macros

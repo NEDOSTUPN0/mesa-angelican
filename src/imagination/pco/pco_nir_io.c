@@ -29,7 +29,7 @@ static inline bool is_inline_ubo(unsigned desc_set,
    assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
 
    const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
-   return binding_data->is_inline_ubo;
+   return binding_data->is_inline_ubo || binding_data->promoted.count;
 }
 
 /**

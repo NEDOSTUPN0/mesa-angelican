@@ -2152,8 +2152,21 @@ default_dmabuf_feedback_main_device(
    /* Given the device, look for a render node and try to open it. */
    memcpy(&dev, device->data, sizeof(dev));
    node = loader_get_render_node(dev);
-   if (!node)
-      return;
+   if (!node) {
+      /* Split display/render SoCs: the compositor may name its KMS-only
+       * display device (e.g. a platform display controller without a render
+       * node). Fall back to the first render node in the system. */
+      drmDevicePtr devices[16];
+      int n = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
+      for (int i = 0; i < n && !node; i++) {
+         if (devices[i]->available_nodes & (1 << DRM_NODE_RENDER))
+            node = strdup(devices[i]->nodes[DRM_NODE_RENDER]);
+      }
+      if (n > 0)
+         drmFreeDevices(devices, n);
+      if (!node)
+         return;
+   }
    fd = loader_open_device(node);
    if (fd == -1) {
       free(node);

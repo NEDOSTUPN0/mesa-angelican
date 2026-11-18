@@ -301,6 +301,45 @@ pco_data *pco_shader_data(pco_shader *shader)
 }
 
 /**
+ * \brief Wraps an already compiled binary and its data in a shader object.
+ *
+ * The result only supports the data and binary accessors; it is meant for
+ * caches of internally generated shaders.
+ *
+ * \param[in] ctx PCO compiler context.
+ * \param[in] stage Shader stage.
+ * \param[in] data Shader data produced by the original compile.
+ * \param[in] binary Encoded shader binary.
+ * \param[in] binary_size Size of the binary in bytes.
+ * \param[in] mem_ctx Ralloc memory allocation context.
+ * \return The PCO shader, or NULL on failure.
+ */
+pco_shader *pco_shader_from_binary(pco_ctx *ctx,
+                                   mesa_shader_stage stage,
+                                   const pco_data *data,
+                                   const void *binary,
+                                   unsigned binary_size,
+                                   void *mem_ctx)
+{
+   pco_shader *shader = rzalloc_size(mem_ctx, sizeof(*shader));
+   if (!shader)
+      return NULL;
+
+   shader->ctx = ctx;
+   shader->stage = stage;
+   shader->name = "cached";
+   shader->is_internal = true;
+   list_inithead(&shader->funcs);
+   memcpy(&shader->data, data, sizeof(*data));
+
+   util_dynarray_init(&shader->binary, shader);
+   void *dst = util_dynarray_grow_bytes(&shader->binary, 1, binary_size);
+   memcpy(dst, binary, binary_size);
+
+   return shader;
+}
+
+/**
  * \brief Returns precompilation data for a shader.
  *
  * \param[in] shader PCO shader.

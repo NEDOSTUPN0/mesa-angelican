@@ -85,6 +85,9 @@ struct pvr_render_job {
       bool z_only_render : 1;
    };
 
+   /* Initial pixel output register values (used without a background object). */
+   uint32_t usc_clear_register[4];
+
    /* PDS pixel event for partial renders do not depend on the view index. */
    uint32_t pr_pds_pixel_event_data_offset;
 

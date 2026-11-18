@@ -110,6 +110,11 @@ write_image_sampler(const struct pvr_descriptor_set *set,
 
    struct pvr_combined_image_sampler_descriptor image_sampler_desc = { 0 };
 
+   /* Null image views sample a zero-filled texture: PCO does not guard
+    * texture sampling against null descriptors.
+    */
+   image_sampler_desc.image = set->layout->null_image;
+
    struct pvr_sampler *sampler;
    if (binding->immutable_sampler_count) {
       sampler = binding->immutable_samplers[elem];
@@ -174,6 +179,13 @@ write_sampled_image(const struct pvr_descriptor_set *set,
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
+   if (!image_view) {
+      memcpy(desc_mapping,
+             &set->layout->null_image,
+             sizeof(set->layout->null_image));
+      return;
+   }
+
    struct pvr_image_descriptor sampled_image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
 
@@ -207,16 +219,10 @@ write_storage_image(const struct pvr_descriptor_set *set,
       image_view->image_state[is_cube ? PVR_TEXTURE_STATE_STORAGE
                                       : PVR_TEXTURE_STATE_SAMPLE];
 
-   if (!PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)) {
-      struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1;
-      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(&storage_image_desc.words[1],
-                                               &word1);
-
-      word1.index_lookup = true;
-      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_pack(&storage_image_desc.words[1],
-                                             &word1);
-   }
-
+   /* XCLIPSE: no index_lookup on cores without extended integer lookup. PCO
+    * always passes non-normalized float coords there, which an index lookup
+    * reads as integers (GE8320 imageLoad returned 0, imageStore hit garbage).
+    */
    memcpy(desc_mapping, &storage_image_desc, sizeof(storage_image_desc));
 }
 
@@ -238,17 +244,6 @@ write_buffer_view(const struct pvr_descriptor_set *set,
 
    VK_FROM_HANDLE(pvr_buffer_view, buffer_view, _buffer_view);
    struct pvr_image_descriptor buffer_view_state = buffer_view->image_state;
-
-   if (is_texel_buffer &&
-       !PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)) {
-      struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1;
-      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(&buffer_view_state.words[1],
-                                               &word1);
-
-      word1.index_lookup = true;
-      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_pack(&buffer_view_state.words[1],
-                                             &word1);
-   }
 
    memcpy(desc_mapping, &buffer_view_state, sizeof(buffer_view_state));
 }

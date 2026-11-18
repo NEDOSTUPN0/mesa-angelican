@@ -20,6 +20,8 @@
 #include "util/ralloc.h"
 #include "util/os_misc.h"
 
+#include "util/detect_os.h"
+#include "vk_android.h"
 #include "vk_util.h"
 #include "vk_log.h"
 
@@ -124,8 +126,11 @@ static void pvr_physical_device_get_supported_extensions(
    struct vk_device_extension_table *extensions, struct pvr_instance* instance)
 {
    *extensions = (struct vk_device_extension_table){
+#if DETECT_OS_ANDROID
+      .ANDROID_native_buffer = vk_android_get_ugralloc() != NULL,
+#endif
       .KHR_bind_memory2 = true,
-      .KHR_buffer_device_address = false,
+      .KHR_buffer_device_address = true,
       .KHR_copy_commands2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
@@ -189,9 +194,13 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_unified_image_layouts = true,
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_vertex_attribute_divisor = true,
+      .KHR_vulkan_memory_model = true,
       .KHR_workgroup_memory_explicit_layout = true,
+      .KHR_zero_initialize_workgroup_memory = true,
       .EXT_border_color_swizzle = true,
-      .EXT_color_write_enable = true,
+      /* Off: dynamic color write enable makes every FS read back the tile
+       * (fbfetch + overlap check, no HSR); zink works without it. */
+      .EXT_color_write_enable = false,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_clamp_zero_one = true,
@@ -201,12 +210,18 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_image_drm_format_modifier = true,
+      .EXT_image_robustness = true,
+      .EXT_pipeline_creation_cache_control = true,
+      .EXT_pipeline_creation_feedback = true,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_dma_buf = true,
       .EXT_host_query_reset = true,
-      .EXT_image_2d_view_of_3d = true,
+      /* Every 2D sample becomes a 3D sample with a per-pixel LOD when this is
+       * enabled, see pco_nir_tex.c.
+       */
+      .EXT_image_2d_view_of_3d = false,
       .EXT_image_sliced_view_of_3d = true,
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
@@ -341,8 +356,8 @@ static void pvr_physical_device_get_supported_features(
       .descriptorBindingVariableDescriptorCount = false,
       .runtimeDescriptorArray = false,
       .samplerFilterMinmax = false,
-      .vulkanMemoryModel = false,
-      .vulkanMemoryModelDeviceScope = false,
+      .vulkanMemoryModel = true,
+      .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = false,
       .shaderOutputViewportIndex = false,
       .shaderOutputLayer = false,
@@ -413,7 +428,7 @@ static void pvr_physical_device_get_supported_features(
       .uniformBufferStandardLayout = true,
 
       /* VK_EXT_color_write_enable */
-      .colorWriteEnable = true,
+      .colorWriteEnable = false,
 
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state */
       .extendedDynamicState = true,
@@ -428,9 +443,11 @@ static void pvr_physical_device_get_supported_features(
       .extendedDynamicState3DepthClampEnable = false,
       .extendedDynamicState3PolygonMode = false,
       .extendedDynamicState3RasterizationSamples = true,
-      .extendedDynamicState3SampleMask = true,
-      .extendedDynamicState3AlphaToCoverageEnable = true,
-      .extendedDynamicState3AlphaToOneEnable = true,
+      /* Static, so the FS can skip the sample check (see pco_data.skip). */
+      .extendedDynamicState3SampleMask = false,
+      /* Static, so the FS can skip the sample check (see pco_data.skip). */
+      .extendedDynamicState3AlphaToCoverageEnable = false,
+      .extendedDynamicState3AlphaToOneEnable = false,
       .extendedDynamicState3LogicOpEnable = false,
       .extendedDynamicState3ColorBlendEnable = false,
       .extendedDynamicState3ColorBlendEquation = false,
@@ -467,8 +484,8 @@ static void pvr_physical_device_get_supported_features(
       .descriptorBindingInlineUniformBlockUpdateAfterBind = true,
 
       /* VK_EXT_image_2d_view_of_3d */
-      .image2DViewOf3D = true,
-      .sampler2DViewOf3D = true,
+      .image2DViewOf3D = false,
+      .sampler2DViewOf3D = false,
 
       /* VK_EXT_image_sliced_view_of_3d */
       .imageSlicedViewOf3D = true,
@@ -480,6 +497,12 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = true,
+
+      /* Vulkan 1.3 / VK_EXT_image_robustness */
+      .robustImageAccess = true,
+
+      /* Vulkan 1.3 / VK_EXT_pipeline_creation_cache_control */
+      .pipelineCreationCacheControl = true,
 
       /* Vulkan 1.3 / VK_EXT_private_data */
       .privateData = true,
@@ -501,7 +524,7 @@ static void pvr_physical_device_get_supported_features(
       .transformFeedback = true,
 
       /* Vulkan 1.2 / VK_KHR_buffer_device_address */
-      .bufferDeviceAddress = false,
+      .bufferDeviceAddress = true,
       .bufferDeviceAddressCaptureReplay = false,
       .bufferDeviceAddressMultiDevice = false,
 
@@ -548,7 +571,7 @@ static void pvr_physical_device_get_supported_features(
       .workgroupMemoryExplicitLayout16BitAccess = false,
 
       /* Vulkan 1.3 / VK_KHR_zero_initialize_workgroup_memory */
-      .shaderZeroInitializeWorkgroupMemory = false,
+      .shaderZeroInitializeWorkgroupMemory = true,
 
       /* VK_EXT_border_color_swizzle */
       .borderColorSwizzle = true,
@@ -592,7 +615,7 @@ static uint32_t get_api_version(void)
    if (version_override)
       return version_override;
 
-   return VK_MAKE_API_VERSION(0, 1, 2, VK_HEADER_VERSION);
+   return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
 }
 
 static unsigned
@@ -1137,6 +1160,9 @@ static bool pvr_device_is_conformant(const struct pvr_device_info *info)
    switch (bvnc) {
    case PVR_BVNC_PACK(36, 52, 104, 182):
    case PVR_BVNC_PACK(36, 53, 104, 796):
+   /* XCLIPSE: GE8320 (22.87.104.18, Redmi 9C, services DDK 1.11), loaded without
+    * PVR_I_WANT_A_BROKEN_VULKAN_DRIVER while it is brought up. Not conformant. */
+   case PVR_BVNC_PACK(22, 87, 104, 18):
       return true;
 
    default:

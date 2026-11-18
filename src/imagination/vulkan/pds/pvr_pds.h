@@ -928,6 +928,8 @@ struct pvr_pds_descriptor_set {
 #define PVR_BUFFER_TYPE_SCRATCH_INFO (13)
 #define PVR_BUFFER_TYPE_SAMPLE_LOCATIONS (14)
 #define PVR_BUFFER_TYPE_GLOBAL_SHMEM (15)
+/* Contents of a UBO promoted to shared registers (desc_set, binding). */
+#define PVR_BUFFER_TYPE_UBO_DATA (16)
 #define PVR_BUFFER_TYPE_INVALID (~0)
 
 struct pvr_pds_buffer {

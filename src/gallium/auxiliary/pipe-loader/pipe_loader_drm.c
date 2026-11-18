@@ -151,7 +151,8 @@ pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zin
    }
 
    /* powervr has no Gallium driver and relies on Zink */
-   if (strcmp(ddev->base.driver_name, "powervr") == 0) {
+   if (strcmp(ddev->base.driver_name, "powervr") == 0 ||
+       strcmp(ddev->base.driver_name, "pvrsrvkm") == 0) {
       FREE(ddev->base.driver_name);
       ddev->base.driver_name = strdup("zink");
    }

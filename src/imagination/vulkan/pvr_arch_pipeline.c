@@ -67,6 +67,7 @@
 #include "vk_graphics_state.h"
 #include "vk_log.h"
 #include "vk_object.h"
+#include "vk_pipeline.h"
 #include "vk_pipeline_cache.h"
 #include "vk_pipeline_layout.h"
 #include "vk_render_pass.h"
@@ -534,6 +535,16 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
    if (!pds_info->entries) {
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto err_free_static_consts;
+   }
+
+   for (unsigned u = 0; u < data->common.promoted_ubo_count; ++u) {
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_UBO_DATA,
+         .size_in_dwords = data->common.promoted_ubos[u].range.count,
+         .destination = data->common.promoted_ubos[u].range.start,
+         .desc_set = data->common.promoted_ubos[u].desc_set,
+         .binding = data->common.promoted_ubos[u].binding,
+      };
    }
 
    if (data->common.push_consts.range.count > 0) {
@@ -1242,6 +1253,26 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
    VkResult result = VK_SUCCESS;
 
    for (uint32_t i = 0; i < createInfoCount; i++) {
+      const VkPipelineCreateFlags2KHR flags =
+         vk_compute_pipeline_create_flags(&pCreateInfos[i]);
+
+      /* XCLIPSE: nothing is ever found in a pipeline cache, so every pipeline
+       * needs a compile (VK_EXT_pipeline_creation_cache_control).
+       */
+      if (flags &
+          VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
+         result = VK_PIPELINE_COMPILE_REQUIRED;
+         pPipelines[i] = VK_NULL_HANDLE;
+
+         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
+            for (uint32_t j = i + 1; j < createInfoCount; j++)
+               pPipelines[j] = VK_NULL_HANDLE;
+            break;
+         }
+
+         continue;
+      }
+
       const VkResult local_result =
          pvr_compute_pipeline_create(device,
                                      cache,
@@ -2498,6 +2529,11 @@ static void pvr_init_descriptors(pco_data *data,
 
          binding_data->is_inline_ubo = layout_binding->type ==
                                        VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+
+         binding_data->is_dyn_buf =
+            layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+            layout_binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+            layout_binding->descriptor_count != 1;
       }
    }
 }
@@ -2722,6 +2758,42 @@ pvr_preprocess_shader_data(pco_data *data,
 
       if (state->ms)
          nir->info.fs.uses_sample_shading |= state->ms->sample_shading_enable;
+
+      {
+         bool a2c_dyn = BITSET_TEST(state->dynamic,
+                                    MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE);
+         bool mask_dyn =
+            BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK);
+         bool a2c_possible =
+            a2c_dyn || (state->ms && state->ms->alpha_to_coverage_enable);
+         bool samples_dyn = BITSET_TEST(
+            state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+         uint32_t samples_mask =
+            state->ms && !samples_dyn
+               ? BITFIELD_MASK(MAX2(state->ms->rasterization_samples, 1))
+               : 0xffff;
+         bool mask_full =
+            !mask_dyn && (!state->ms || (state->ms->sample_mask & samples_mask) ==
+                                           samples_mask);
+
+         data->fs.skip.alpha_to_one =
+            !BITSET_TEST(state->dynamic,
+                         MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) &&
+            !(state->ms && state->ms->alpha_to_one_enable);
+         data->fs.skip.alpha_to_coverage = !a2c_possible;
+         data->fs.skip.sample_check = !a2c_possible && mask_full &&
+                                      !nir->info.fs.uses_sample_shading;
+         if (getenv("PVR_FS_SKIP_LOG"))
+            fprintf(stderr,
+                    "pvr fs skip: a2c_dyn %d mask_dyn %d samples_dyn %d ms %p "
+                    "mask 0x%x samples %u a2c %d sshading %d -> a2c %d check %d\n",
+                    a2c_dyn, mask_dyn, samples_dyn, (void *)state->ms,
+                    state->ms ? state->ms->sample_mask : 0,
+                    state->ms ? state->ms->rasterization_samples : 0,
+                    state->ms ? state->ms->alpha_to_coverage_enable : 0,
+                    nir->info.fs.uses_sample_shading,
+                    data->fs.skip.alpha_to_coverage, data->fs.skip.sample_check);
+      }
 
       /* TODO: push consts, dynamic state, etc. */
       break;
@@ -3276,6 +3348,21 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
 
       pco_process_ir(pco_ctx, *pco);
       pco_encode_ir(pco_ctx, *pco);
+
+      if (stage == MESA_SHADER_FRAGMENT) {
+         const char *raw_fs = getenv("PVR_FS_RAW");
+         if (raw_fs && pco_shader_override_binary(*pco, raw_fs)) {
+            const char *temps = getenv("PVR_FS_RAW_TEMPS");
+            if (temps)
+               pco_shader_data(*pco)->common.temps = atoi(temps);
+
+            fprintf(stderr,
+                    "pvr: FS replaced by %s (%u bytes, %u temps)\n",
+                    raw_fs,
+                    pco_shader_binary_size(*pco),
+                    pco_shader_data(*pco)->common.temps);
+         }
+      }
    }
 
    pvr_vertex_state_save(gfx_pipeline, *vs);
@@ -3675,6 +3762,26 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
    VkResult result = VK_SUCCESS;
 
    for (uint32_t i = 0; i < createInfoCount; i++) {
+      const VkPipelineCreateFlags2KHR flags =
+         vk_graphics_pipeline_create_flags(&pCreateInfos[i]);
+
+      /* XCLIPSE: nothing is ever found in a pipeline cache, so every pipeline
+       * needs a compile (VK_EXT_pipeline_creation_cache_control).
+       */
+      if (flags &
+          VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
+         result = VK_PIPELINE_COMPILE_REQUIRED;
+         pPipelines[i] = VK_NULL_HANDLE;
+
+         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
+            for (uint32_t j = i + 1; j < createInfoCount; j++)
+               pPipelines[j] = VK_NULL_HANDLE;
+            break;
+         }
+
+         continue;
+      }
+
       const VkResult local_result =
          pvr_graphics_pipeline_create(device,
                                       cache,
