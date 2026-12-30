@@ -2969,9 +2969,14 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
    pvr_cmd_buffer_update_barriers(cmd_buffer, type);
 
-   /* TODO: Add proper support for joining consecutive event sub_cmd? */
    if (state->current_sub_cmd) {
-      if (state->current_sub_cmd->type == type) {
+      /* An event sub command holds a single event, continuing it would replace
+       * that event, e.g. drop a barrier that is still needed.
+       *
+       * TODO: Add proper support for joining consecutive event sub_cmd?
+       */
+      if (state->current_sub_cmd->type == type &&
+          type != PVR_SUB_CMD_TYPE_EVENT) {
          /* Continue adding to the current sub command. */
          return VK_SUCCESS;
       }
