@@ -2888,6 +2888,9 @@ static void pvr_early_init_shader_data(pco_data *data,
 
    data->common.image_sliced_view_of_3d =
       device->vk.enabled_features.imageSlicedViewOf3D;
+   data->common.sampler_2d_view_of_3d =
+      device->vk.enabled_features.sampler2DViewOf3D;
+
 
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX:
