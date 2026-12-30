@@ -205,6 +205,12 @@ static const uint8_t sop_blend_premul_over[PCO_SOP_INSTR_BYTES] = {
    0xb9, 0xc0, 0x00, 0x0f, 0xa3, 0xb4, 0x00,
 };
 
+/* soppck: S0 = W1, S1 = W0 of sopconv -> W0 = U8888. */
+static const uint8_t sop_pck_u8888[PCO_SOP_INSTR_BYTES] = {
+   0x94, 0x99, 0x99, 0x0f, 0x06, 0x4f, 0xa0,
+   0xb1, 0x00, 0x00, 0x00, 0x99, 0x99, 0xf0,
+};
+
 /* sopconvmul: S0..S3 = G, B, A, R factors (F32), S4/S5 = texture as F16
  * pairs (BA, RG) -> W0, W1 = texture * factors as F16 pairs.
  */
@@ -266,6 +272,17 @@ static void pco_map_sop_igrp(pco_igrp *igrp, pco_instr *instr)
 
       igrp->sop = sop_conv_f32;
       igrp->variant.hdr = PCO_IGRP_HDR_MAIN_BRIEF;
+      igrp->variant.iss = PCO_ISS_NONE;
+   } else if (instr->op == PCO_OP_SOPPCK) {
+      assert(pco_ref_get_chans(src) == 2);
+      src = pco_ref_chans(src, 1);
+
+      igrp->srcs.s[0] = pco_ref_offset(src, 1);
+      igrp->srcs.s[1] = src;
+      igrp->dests.w[0] = dest;
+
+      igrp->sop = sop_pck_u8888;
+      igrp->variant.hdr = PCO_IGRP_HDR_MAIN;
       igrp->variant.iss = PCO_ISS_NONE;
    } else {
       assert(pco_ref_get_chans(src) == 2);
@@ -564,7 +581,7 @@ static void pco_instr_to_igrp(pco_builder *b,
                               unsigned *offset_bytes)
 {
    if (instr->op == PCO_OP_SOPCONV || instr->op == PCO_OP_SOPCONVMUL ||
-       instr->op == PCO_OP_SOPBLEND)
+       instr->op == PCO_OP_SOPBLEND || instr->op == PCO_OP_SOPPCK)
       pco_map_sop_igrp(igrp, instr);
    else
       pco_map_igrp(igrp, instr);

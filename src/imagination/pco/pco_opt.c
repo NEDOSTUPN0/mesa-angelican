@@ -290,7 +290,8 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
       if (pixout_back_prop < 0)
          pixout_back_prop = !getenv("PCO_NO_PIXOUT_BACK_PROP");
 
-      if (!pixout_back_prop || instr->op != PCO_OP_PCK)
+      if (!pixout_back_prop ||
+          (instr->op != PCO_OP_PCK && instr->op != PCO_OP_SOPPCK))
          return false;
 
       bool has_isp_fb = false;
@@ -438,12 +439,19 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
           pco_ref_get_reg_class(*from) != PCO_REG_CLASS_SHARED ||
           to_src_index == 0 || to_src_index == 3)
          return false;
+   } else if (to_instr->op == PCO_OP_SOPCONV &&
+              !pco_ref_has_mods_set(*from) &&
+              (pco_ref_is_ssa(*from) ||
+               (pco_ref_is_reg(*from) &&
+                pco_ref_get_reg_class(*from) == PCO_REG_CLASS_CONST))) {
+      return true;
    } else if (to_instr->op == PCO_OP_SOPCONV) {
       if (pco_ref_has_mods_set(*from) || !pco_ref_is_reg(*from) ||
           pco_ref_get_reg_class(*from) != PCO_REG_CLASS_SHARED ||
           to_src_index == 2)
          return false;
-   } else if (to_instr->op == PCO_OP_SOPBLEND) {
+   } else if (to_instr->op == PCO_OP_SOPBLEND ||
+              to_instr->op == PCO_OP_SOPPCK) {
       return false;
    }
 

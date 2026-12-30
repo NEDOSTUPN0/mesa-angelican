@@ -2573,6 +2573,68 @@ static pco_instr *trans_is_null_desc(trans_ctx *tctx,
 }
 
 /**
+ * \brief Checks whether a value is only written to the pixel outputs, so that
+ * the precision of F16 is enough for a conversion to 8 bits.
+ *
+ * \param[in] tctx Translation context.
+ * \param[in] def The value.
+ * \return True if the value is only written to the pixel outputs.
+ */
+static bool is_only_fs_output(trans_ctx *tctx, nir_def *def)
+{
+   static int disabled = -1;
+   if (disabled < 0)
+      disabled = !!getenv("PCO_NO_SOP_PCK");
+
+   if (disabled || tctx->stage != MESA_SHADER_FRAGMENT ||
+       tctx->shader->is_internal || nir_def_is_unused(def))
+      return false;
+
+   nir_foreach_use_including_if (use, def) {
+      if (nir_src_is_if(use))
+         return false;
+
+      const nir_instr *instr = nir_src_use_instr(use);
+      if (instr->type != nir_instr_type_intrinsic)
+         return false;
+
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if ((intr->intrinsic != nir_intrinsic_store_output &&
+           intr->intrinsic != nir_intrinsic_frag_store_pco) ||
+          use != &intr->src[0])
+         return false;
+   }
+
+   return true;
+}
+
+/**
+ * \brief Packs a colour to U8888 with the F16SOP unit.
+ *
+ * Two instruction groups and no constraints on the sources, instead of four
+ * repeats of pck with consecutive registers.
+ *
+ * \param[in] tctx Translation context.
+ * \param[in] dest Destination.
+ * \param[in] src The colour, a vec4.
+ * \return The last PCO instruction.
+ */
+static pco_instr *trans_sop_pck(trans_ctx *tctx, pco_ref dest, pco_ref src)
+{
+   pco_ref f16 = pco_ref_new_ssa(tctx->func, 32, 2);
+   pco_ref chan[4];
+
+   for (unsigned c = 0; c < 4; c++) {
+      chan[c] = pco_ref_new_ssa32(tctx->func);
+      pco_comp(&tctx->b, chan[c], src, pco_ref_val16(c));
+   }
+
+   pco_sopconv(&tctx->b, f16, chan[0], chan[1], chan[2], chan[3]);
+
+   return pco_soppck(&tctx->b, dest, f16);
+}
+
+/**
  * \brief Translates a NIR intrinsic instruction into PCO.
  *
  * \param[in,out] tctx Translation context.
@@ -3128,6 +3190,13 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       enum pco_pck_fmt pck_fmt = pco_pck_format_from_pipe_format(fmt);
       bool scale = util_format_is_unorm(fmt) || util_format_is_snorm(fmt);
       unsigned chans = pco_ref_get_chans(src[0]);
+
+      if (pck_fmt == PCO_PCK_FMT_U8888 && scale && chans == 4 &&
+          is_only_fs_output(tctx, &intr->def)) {
+         instr = trans_sop_pck(tctx, dest, src[0]);
+         break;
+      }
+
       instr = pco_pck(&tctx->b,
                       dest,
                       src[0],

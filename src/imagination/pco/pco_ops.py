@@ -568,5 +568,7 @@ O_VOTE = pseudo_op('vote', [OM_EXEC_CND, OM_VOTE_OP], 1, 1)
 # sopconv: {r, g, b, a} F32 colour -> 2 regs of F16 pairs; sopblend: blend them into a pixout reg.
 O_SOPCONV = pseudo_op('sopconv', [], 1, 4)
 O_SOPBLEND = pseudo_op('sopblend', [OM_OLCHK, OM_END], 1, 1)
+# soppck: 2 regs of F16 pairs -> U8888.
+O_SOPPCK = pseudo_op('soppck', [OM_OLCHK, OM_END], 1, 1)
 # sopconvmul: {tex (F16 smp result), r, g, b, a} -> tex * factors as 2 regs of F16 pairs.
 O_SOPCONVMUL = pseudo_op('sopconvmul', [], 1, 5)
