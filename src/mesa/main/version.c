@@ -691,7 +691,10 @@ done:
     *
     * Now that we know our version, enable seamless filtering for GLES3 only.
     */
-   ctx->Texture.CubeMapSeamless = _mesa_is_gles3(ctx);
+   /* OpenGL ES 2.0 doesn't have it, but accepts it. Filtering without it needs
+    * additional shader code with powervr.
+    */
+   ctx->Texture.CubeMapSeamless = _mesa_is_gles2(ctx);
 
    /* First time initialization. */
    _mesa_update_valid_to_render_state(ctx);

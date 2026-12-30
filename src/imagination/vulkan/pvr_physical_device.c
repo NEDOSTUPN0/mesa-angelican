@@ -229,7 +229,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_inline_uniform_block = true,
       .EXT_line_rasterization = true,
       .EXT_map_memory_placed = true,
-      .EXT_non_seamless_cube_map = true,
+      .EXT_non_seamless_cube_map = false,
       .EXT_physical_device_drm = true,
       .EXT_primitive_topology_list_restart = true,
       .EXT_private_data = true,
@@ -498,7 +498,7 @@ static void pvr_physical_device_get_supported_features(
       .memoryUnmapReserve = true,
 
       /* VK_EXT_non_seamless_cube_map */
-      .nonSeamlessCubeMap = true,
+      .nonSeamlessCubeMap = false,
 
       /* Vulkan 1.3 / VK_EXT_image_robustness */
       .robustImageAccess = true,

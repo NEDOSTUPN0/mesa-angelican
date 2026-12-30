@@ -198,9 +198,13 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       }
    }
 
+   /* CEMEDGE_DONTFILTER is ignored by GE8320, only CR_TPU can turn off the
+    * filtering over the edges of cubes there and it is set for a whole render.
+    */
    pvr_csb_pack (&sampler->descriptor.words[1], TEXSTATE_SAMPLER_WORD1, word) {
       word.cemedge_dontfilter =
-         (pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
+         !!(pCreateInfo->flags &
+            VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
    }
 
 #ifndef NDEBUG
