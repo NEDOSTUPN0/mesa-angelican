@@ -793,6 +793,18 @@ static const float blend_xyz[][3] = {
    [PIPE_ADVANCED_BLEND_HARDMIX] = { 1, 1, 1 },
 };
 
+/* Division may be inexact, but some of the equations have a discontinuity at
+ * one, so make sure that x / x is exact.
+ */
+static nir_def *
+unpremultiply(nir_builder *b, nir_def *rgb, nir_def *a)
+{
+   nir_def *unpre = nir_bcsel(b, nir_feq(b, rgb, a), imm3(b, 1.0),
+                              nir_fdiv(b, rgb, a));
+
+   return nir_bcsel(b, nir_feq_imm(b, a, 0.0), imm3(b, 0.0), unpre);
+}
+
 static nir_def *
 nir_blend_advanced(
    nir_builder *b,
@@ -822,20 +834,14 @@ nir_blend_advanced(
    /* Unpremultiply */
    nir_def *src_rgb_unpre;
    if (options->rt[rt].src_premultiplied) {
-      src_rgb_unpre = nir_bcsel(b,
-                                nir_feq_imm(b, src_a, 0.0),
-                                imm3(b, 0.0),
-                                nir_fdiv(b, src_rgb, src_a));
+      src_rgb_unpre = unpremultiply(b, src_rgb, src_a);
    } else {
       src_rgb_unpre = src_rgb;
    }
 
    nir_def *dst_rgb_unpre;
    if (options->rt[rt].dst_premultiplied) {
-      dst_rgb_unpre = nir_bcsel(b,
-                                nir_feq_imm(b, dst_a, 0.0),
-                                imm3(b, 0.0),
-                                nir_fdiv(b, dst_rgb, dst_a));
+      dst_rgb_unpre = unpremultiply(b, dst_rgb, dst_a);
    } else {
       dst_rgb_unpre = dst_rgb;
    }
