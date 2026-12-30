@@ -456,6 +456,12 @@ struct pvr_cmd_buffer_xfb_state {
    /* Whether transform feedback is currently active for the cmd_buffer. */
    bool is_active;
 
+   /* Whether something was drawn since the begin, and the number of vertices of
+    * the primitives that the programs were made for.
+    */
+   bool has_draws;
+   uint32_t primitive_vertex_count;
+
    struct pvr_xfb_binding bindings[PVR_XFB_MAX_BUFFERS];
 
    uint32_t counter_buffer_count;

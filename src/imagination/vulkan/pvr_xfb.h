@@ -117,6 +117,9 @@ pvr_xfb_get_counter_bytes(const struct pvr_device_info *const dev_info)
 
 #ifdef PVR_PER_ARCH
 
+VkResult PVR_PER_ARCH(xfb_prepare_draw)(struct pvr_cmd_buffer *cmd_buffer);
+#   define pvr_arch_xfb_prepare_draw PVR_PER_ARCH(xfb_prepare_draw)
+
 void PVR_PER_ARCH(xfb_query_pool_begin)(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_query_pool *pool,
                                         uint32_t query_idx);

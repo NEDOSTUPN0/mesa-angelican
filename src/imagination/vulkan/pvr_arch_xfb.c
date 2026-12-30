@@ -89,6 +89,7 @@ static VkResult pvr_create_xfb_streamout_program_config(
 
    input_config->primitive_type =
       pvr_get_output_primitive_vertex_count(topology);
+   recording_state->primitive_vertex_count = input_config->primitive_type;
    input_config->varying_count = xfb_shader_state->varying_count;
 
    input_config->data.buffer_info = vk_alloc(
@@ -207,10 +208,7 @@ pvr_setup_end_program_config(struct pvr_cmd_buffer *cmd_buffer,
       cmd_buffer->state.gfx_pipeline;
    const struct pvr_xfb_shader_state *xfb_shader_state =
       &pipeline->shader_state.xfb_shader_state;
-   struct vk_dynamic_graphics_state *const dynamic_state =
-      &cmd_buffer->vk.dynamic_graphics_state;
-   const uint32_t prim_vert_count = pvr_get_output_primitive_vertex_count(
-      dynamic_state->ia.primitive_topology);
+   const uint32_t prim_vert_count = xfb_state->primitive_vertex_count;
 
    if (xfb_state->counter_buffer_count) {
       input->counter_buffer_count = xfb_state->counter_buffer_count;
@@ -758,6 +756,28 @@ static VkResult pvr_xfb_start(struct pvr_cmd_buffer *cmd_buffer)
    return VK_SUCCESS;
 }
 
+/* The dynamic topology may be set after the begin. The programs depend on it, so
+ * make them again. Nothing was written yet, and the init program starts from the
+ * same counters.
+ */
+VkResult PVR_PER_ARCH(xfb_prepare_draw)(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
+
+   if (!xfb_state->is_active || xfb_state->has_draws)
+      return VK_SUCCESS;
+
+   xfb_state->has_draws = true;
+
+   if (pvr_get_output_primitive_vertex_count(
+          cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology) ==
+       xfb_state->primitive_vertex_count) {
+      return VK_SUCCESS;
+   }
+
+   return pvr_xfb_start(cmd_buffer);
+}
+
 void PVR_PER_ARCH(CmdBindTransformFeedbackBuffersEXT)(
    VkCommandBuffer commandBuffer,
    uint32_t firstBinding,
@@ -837,6 +857,7 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
 
    if (state->gfx_pipeline->shader_state.xfb_shader_state.varying_count) {
       xfb_state->is_active = true;
+      xfb_state->has_draws = false;
       pvr_xfb_start(cmd_buffer);
    }
 }
