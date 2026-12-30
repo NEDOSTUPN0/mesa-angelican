@@ -1548,9 +1548,6 @@ static void pvr_uv_space(const struct pvr_device_info *dev_info,
 
          if (state->filter[0U] > PVR_FILTER_POINT) {
             layer->layer_floats = PVR_INT_COORD_SET_FLOATS_4;
-         } else if (src_rect->extent.width == 0U ||
-                    src_rect->extent.height == 0U) {
-            layer->layer_floats = PVR_INT_COORD_SET_FLOATS_0;
          } else if ((src_rect->offset.x * dst_x1 !=
                      src_x1 * dst_rect->offset.x) ||
                     (src_rect->offset.y * dst_y1 !=

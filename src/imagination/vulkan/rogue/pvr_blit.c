@@ -321,14 +321,11 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
          dst_offset.y = region->dstOffsets[1].y;
       }
 
-      /* If any of the extent regions is zero, then reject the blit and
-       * continue.
+      /* Nothing is written if the destination is empty. An empty source samples
+       * the same position for the whole destination.
        */
-      if (!src_width || !src_height || !dst_width || !dst_height ||
-          !(max_dst_z - min_dst_z) || !(max_src_z - min_src_z)) {
-         mesa_loge("BlitImage: Region %i has an area of zero", i);
+      if (!dst_width || !dst_height || max_dst_z == min_dst_z)
          continue;
-      }
 
       src_extent = (VkExtent3D){
          .width = src_width,
