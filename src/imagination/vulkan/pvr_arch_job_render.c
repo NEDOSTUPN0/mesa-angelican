@@ -980,12 +980,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
          uint32_t alignment_x;
          uint32_t alignment_y;
 
-         if (job->ds.has_alignment_transfers) {
-            rogue_get_zls_tile_size_xy(dev_info, &alignment_x, &alignment_y);
-         } else {
-            alignment_x = ROGUE_IPF_TILE_SIZE_PIXELS;
-            alignment_y = ROGUE_IPF_TILE_SIZE_PIXELS;
-         }
+         rogue_get_zls_tile_size_xy(dev_info, &alignment_x, &alignment_y);
 
          rogue_get_isp_num_tiles_xy(
             dev_info,
@@ -998,8 +993,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
          value.zlsextent_x_z -= 1;
          value.zlsextent_y_z -= 1;
 
-         if (job->ds.memlayout == PVR_MEMLAYOUT_TWIDDLED &&
-             !job->ds.has_alignment_transfers) {
+         if (job->ds.memlayout == PVR_MEMLAYOUT_TWIDDLED) {
             value.loadtwiddled = true;
             value.storetwiddled = true;
          }
