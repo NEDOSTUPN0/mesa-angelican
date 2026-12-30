@@ -1801,8 +1801,30 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_lower_helper_writes, true);
 
    /* Internal shaders will be using invalid32 types at this stage. */
-   if (!internal)
+   if (!internal) {
+      /* The new variables of outputs don't have an interpolation qualifier, but
+       * the clipper needs to know which ones are flat.
+       */
+      enum glsl_interp_mode interp_modes[VARYING_SLOT_MAX] = { 0 };
+      if (nir->info.stage != MESA_SHADER_FRAGMENT) {
+         nir_foreach_shader_out_variable (var, nir) {
+            if (var->data.location >= VARYING_SLOT_VAR0 &&
+                var->data.location < VARYING_SLOT_MAX &&
+                var->data.interpolation != INTERP_MODE_NONE)
+               interp_modes[var->data.location] = var->data.interpolation;
+         }
+      }
+
       NIR_PASS(_, nir, nir_unlower_io_to_vars, true);
+
+      if (nir->info.stage != MESA_SHADER_FRAGMENT) {
+         nir_foreach_shader_out_variable (var, nir) {
+            if (var->data.location >= VARYING_SLOT_VAR0 &&
+                var->data.location < VARYING_SLOT_MAX)
+               var->data.interpolation = interp_modes[var->data.location];
+         }
+      }
+   }
 
    if (nir->info.stage == MESA_SHADER_VERTEX && !internal)
       pco_nir_lower_clip_cull_vars(nir);
