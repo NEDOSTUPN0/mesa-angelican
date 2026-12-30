@@ -226,6 +226,9 @@ typedef struct _pco_push_const_data {
    unsigned used;
 } pco_push_const_data;
 
+/** Maximum number of constants in shared registers. */
+#define PCO_MAX_CONST_SHAREDS 64
+
 /** PCO common data. */
 typedef struct _pco_common_data {
    /** System value mappings. */
@@ -246,6 +249,13 @@ typedef struct _pco_common_data {
 
    unsigned spilled_temps;
    pco_range spill_info; /* addr_lo, addr_hi, block_size */
+
+   /** Constants that are loaded into shared registers. The compiler may add
+    * them if the driver allows it.
+    */
+   bool allow_const_shareds;
+   pco_range const_shareds;
+   uint32_t const_values[PCO_MAX_CONST_SHAREDS];
 
    unsigned scratch;
    pco_range scratch_info; /* addr_lo, addr_hi, block_size */

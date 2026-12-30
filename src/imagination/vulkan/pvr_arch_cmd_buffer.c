@@ -6258,6 +6258,13 @@ static VkResult pvr_setup_descriptor_mappings(
             break;
          }
 
+         case PVR_BUFFER_TYPE_COMPILE_TIME:
+            PVR_WRITE(qword_buffer,
+                      descriptor_state->static_consts->dev_addr.addr,
+                      special_buff_entry->const_offset,
+                      pds_info->data_size_in_dwords);
+            break;
+
          case PVR_BUFFER_TYPE_FRONT_FACE_OP: {
             VkFrontFace front_face =
                cmd_buffer->vk.dynamic_graphics_state.rs.front_face;

@@ -589,6 +589,23 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       };
    }
 
+   if (data->common.const_shareds.count > 0) {
+      result = pvr_gpu_upload(device,
+                              device->heaps.general_heap,
+                              data->common.const_values,
+                              PVR_DW_TO_BYTES(data->common.const_shareds.count),
+                              16,
+                              &descriptor_state->static_consts);
+      if (result != VK_SUCCESS)
+         goto err_free_entries;
+
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_COMPILE_TIME,
+         .size_in_dwords = data->common.const_shareds.count,
+         .destination = data->common.const_shareds.start,
+      };
+   }
+
    if (data->common.spill_info.count > 0) {
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_SPILL_INFO,
@@ -2886,7 +2903,8 @@ static void pvr_postprocess_shader_data(pco_data *data,
 
    pvr_setup_descriptors(data, nir, layout);
 
-   /* TODO: common things, like large constants being put into shareds. */
+   /* The compiler appends its constants to the shared registers. */
+   data->common.allow_const_shareds = !nir->info.internal;
 }
 
 static void pvr_early_init_shader_data(pco_data *data,

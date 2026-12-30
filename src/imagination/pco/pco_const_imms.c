@@ -212,3 +212,67 @@ bool pco_const_imms(pco_shader *shader)
 
    return progress;
 }
+
+/**
+ * \brief Moves the remaining immediates to shared registers.
+ *
+ * An immediate takes an instruction group of its own in each shader instance,
+ * while most instructions can read shared registers directly.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_const_shareds(pco_shader *shader)
+{
+   pco_common_data *common = &shader->data.common;
+   bool progress = false;
+
+   if (!common->allow_const_shareds)
+      return false;
+
+   assert(!common->const_shareds.count);
+   common->const_shareds.start = common->shareds;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (instr->op != PCO_OP_MOVI32 || !pco_ref_is_ssa(instr->dest[0]) ||
+             pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX) {
+            continue;
+         }
+
+         const uint32_t value = pco_ref_get_imm(instr->src[0]);
+         unsigned index;
+
+         for (index = 0; index < common->const_shareds.count; index++) {
+            if (common->const_values[index] == value)
+               break;
+         }
+
+         /* Registers above the limit need an index register. */
+         if (index == PCO_MAX_CONST_SHAREDS ||
+             common->const_shareds.start + index > ROGUE_MAX_REG_OFFSET) {
+            continue;
+         }
+
+         if (index == common->const_shareds.count) {
+            common->const_values[index] = value;
+            common->const_shareds.count++;
+         }
+
+         pco_builder b =
+            pco_builder_create(func, pco_cursor_before_instr(instr));
+
+         pco_mov(&b,
+                 instr->dest[0],
+                 pco_ref_hwreg(common->const_shareds.start + index,
+                               PCO_REG_CLASS_SHARED));
+
+         pco_instr_delete(instr);
+         progress = true;
+      }
+   }
+
+   common->shareds += common->const_shareds.count;
+
+   return progress;
+}
