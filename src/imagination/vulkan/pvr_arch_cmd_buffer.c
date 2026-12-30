@@ -4286,8 +4286,9 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
                               vk_format_has_depth(src_view->vk.format);
       struct pvr_render_pass_attachment resolve_attachment;
       bool clear_depth = false, clear_stencil = false;
-      VkClearDepthStencilValue clear_values;
+      VkClearDepthStencilValue clear_values = { 0 };
       VkImageCopy2 region;
+      VkResult result;
 
       pvr_resolve_image_copy_region_init(src_view, dst_view, info, &region);
 
@@ -4312,43 +4313,41 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
          }
       }
 
-      /* Resolve depth and if it can clear stencil */
+      /* Resolve depth */
       if (both_depth && hw_render->depth_resolve_mode) {
          region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
          region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 
-         pvr_copy_or_resolve_depth_stencil_region(
+         result = pvr_copy_or_resolve_depth_stencil_region(
             cmd_buffer,
             vk_to_pvr_image(src_view->vk.image),
             vk_to_pvr_image(dst_view->vk.image),
             pvr_resolve_mode_to_op(hw_render->depth_resolve_mode),
-            clear_stencil,
-            &clear_values,
             &region);
+         if (result != VK_SUCCESS)
+            return result;
 
          state->current_sub_cmd->transfer.serialize_with_frag = true;
-         clear_stencil = false;
       }
 
-      /* Resolve stencil and if it can clear depth */
+      /* Resolve stencil */
       if (both_stencil && hw_render->stencil_resolve_mode) {
          region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
          region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
 
-         pvr_copy_or_resolve_depth_stencil_region(
+         result = pvr_copy_or_resolve_depth_stencil_region(
             cmd_buffer,
             vk_to_pvr_image(src_view->vk.image),
             vk_to_pvr_image(dst_view->vk.image),
             pvr_resolve_mode_to_op(hw_render->stencil_resolve_mode),
-            clear_depth,
-            &clear_values,
             &region);
+         if (result != VK_SUCCESS)
+            return result;
 
          state->current_sub_cmd->transfer.serialize_with_frag = true;
-         clear_depth = false;
       }
 
-      /* Clear what it couldn't be cleared yet */
+      /* Clear the aspect that isn't resolved */
       if (clear_stencil || clear_depth) {
          const VkImageAspectFlagBits aspect =
             (clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
@@ -4365,7 +4364,8 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                        vk_to_pvr_image(dst_view->vk.image),
                                        &clear_values,
                                        1,
-                                       &range);
+                                       &range,
+                                       &info->render_area);
 
          state->current_sub_cmd->transfer.serialize_with_frag = true;
       }

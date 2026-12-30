@@ -735,26 +735,14 @@ VkResult pvr_copy_or_resolve_depth_stencil_region(
    const struct pvr_image *src_image,
    const struct pvr_image *dst_image,
    int resolve_op,
-   bool clear_complement,
-   const VkClearDepthStencilValue *ds_clear_values,
    const VkImageCopy2 *region)
 {
-   struct pvr_transfer_cmd transfer_cmd = { 0 };
-
-   pvr_transfer_cmd_init_default(cmd_buffer, &transfer_cmd);
-
-   if (clear_complement) {
-      transfer_cmd.clear_color[1].ui = ds_clear_values->stencil;
-      transfer_cmd.clear_color[0].f = ds_clear_values->depth;
-      transfer_cmd.flags |= PVR_TRANSFER_CMD_FLAGS_FILL;
-   }
-
    return pvr_copy_or_resolve_image_region(cmd_buffer,
                                            resolve_op,
                                            src_image,
                                            dst_image,
                                            region,
-                                           &transfer_cmd);
+                                           NULL);
 }
 
 static bool pvr_can_merge_ds_regions(const struct pvr_image *src_image,
@@ -1427,14 +1415,20 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
                                       const struct pvr_image *image,
                                       const VkClearColorValue *pColor,
                                       const VkImageSubresourceRange *psRange,
+                                      const VkRect2D *rect,
                                       uint32_t flags)
 {
    const uint32_t layer_count =
       vk_image_subresource_layer_count(&image->vk, psRange);
    const uint32_t max_layers = psRange->baseArrayLayer + layer_count;
    VkFormat format = image->vk.format;
-   const VkOffset3D offset = { 0 };
+   VkOffset3D offset = { 0 };
    VkExtent3D mip_extent;
+
+   if (rect) {
+      offset.x = rect->offset.x;
+      offset.y = rect->offset.y;
+   }
 
    assert((psRange->baseArrayLayer + layer_count) <= image->vk.array_layers);
 
@@ -1447,6 +1441,10 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
 
       for (uint32_t level = psRange->baseMipLevel; level < max_level; level++) {
          pvr_calc_mip_level_extents(image, level, &mip_extent);
+         if (rect) {
+            mip_extent.width = rect->extent.width;
+            mip_extent.height = rect->extent.height;
+         }
 
          for (uint32_t depth = 0; depth < mip_extent.depth; depth++) {
             struct pvr_transfer_cmd *transfer_cmd;
@@ -1499,17 +1497,19 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < rangeCount; i++) {
       const VkResult result =
-         pvr_clear_image_range(cmd_buffer, image, pColor, &pRanges[i], 0);
+         pvr_clear_image_range(cmd_buffer, image, pColor, &pRanges[i], NULL, 0);
       if (result != VK_SUCCESS)
          return;
    }
 }
 
+/* Clears only the given rectangle of each range, or everything if NULL. */
 void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
                                    const struct pvr_image *image,
                                    const VkClearDepthStencilValue *pDepthStencil,
                                    uint32_t rangeCount,
-                                   const VkImageSubresourceRange *pRanges)
+                                   const VkImageSubresourceRange *pRanges,
+                                   const VkRect2D *rect)
 {
    for (uint32_t i = 0; i < rangeCount; i++) {
       const VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT |
@@ -1532,8 +1532,12 @@ void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
       clear_ds.float32[0] = pDepthStencil->depth;
       clear_ds.uint32[1] = pDepthStencil->stencil;
 
-      result =
-         pvr_clear_image_range(cmd_buffer, image, &clear_ds, pRanges + i, flags);
+      result = pvr_clear_image_range(cmd_buffer,
+                                     image,
+                                     &clear_ds,
+                                     pRanges + i,
+                                     rect,
+                                     flags);
       if (result != VK_SUCCESS)
          return;
    }
@@ -1554,7 +1558,8 @@ void pvr_rogue_CmdClearDepthStencilImage(
                                  image,
                                  pDepthStencil,
                                  rangeCount,
-                                 pRanges);
+                                 pRanges,
+                                 NULL);
 }
 
 static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
