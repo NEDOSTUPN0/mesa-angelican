@@ -419,6 +419,17 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
       return false;
    }
 
+   /* The registers above this can only be read through an index register, which
+    * the legalizer can't add to the instructions that need the index registers
+    * themselves (e.g. as the element of smp.dynidx). One load into a temp is
+    * also cheaper than setting up the index register for each use.
+    */
+   if (pco_ref_is_hwreg(*from) &&
+       pco_ref_get_reg_class(*from) == PCO_REG_CLASS_SHARED &&
+       pco_ref_get_reg_index(*from) > ROGUE_MAX_REG_OFFSET) {
+      return false;
+   }
+
    /* sopconv(mul) factors: only S1 (the B factor) is restricted to two bank
     * bits; keep it in a temp, everything else may come from shared regs.
     */
