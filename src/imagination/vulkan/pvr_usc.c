@@ -557,11 +557,56 @@ static nir_def *pack_int_value(nir_builder *b,
    return picked_component(b, src, next_sh, sh_reg_layout);
 }
 
-static nir_def *merge_depth_stencil(nir_builder *b,
-                                    nir_def *src,
-                                    enum pipe_format format,
-                                    bool merge_depth,
-                                    unsigned load_idx)
+/* Samples the merge destination, the second image, at the current pixel. */
+static nir_def *
+load_merge_dst(nir_builder *b,
+               const struct pvr_tq_shader_properties *shader_props,
+               const struct pvr_tq_frag_sh_reg_layout *sh_reg_layout,
+               unsigned num_components)
+{
+   nir_variable *pos = nir_get_variable_with_location(b->shader,
+                                                      nir_var_shader_in,
+                                                      VARYING_SLOT_POS,
+                                                      glsl_vec4_type());
+
+   assert(sh_reg_layout->combined_image_samplers.count == 2);
+
+   pco_smp_params params = {
+      .tex_state = nir_load_preamble(
+         b,
+         4,
+         32,
+         .base = sh_reg_layout->combined_image_samplers.offsets[1].image),
+      .smp_state = nir_load_preamble(
+         b,
+         4,
+         32,
+         .base = sh_reg_layout->combined_image_samplers.offsets[1].sampler),
+      .dest_type = nir_type_uint32,
+      .nncoords = true,
+      .coords = nir_channels(b, nir_load_var(b, pos), nir_component_mask(2)),
+      .sampler_dim = GLSL_SAMPLER_DIM_2D,
+      .sample_components = num_components,
+   };
+
+   if (shader_props->merge_dst_msaa) {
+      assert(shader_props->full_rate);
+      params.sampler_dim = GLSL_SAMPLER_DIM_MS;
+      params.ms_index = nir_load_sample_id(b);
+      b->shader->info.fs.uses_sample_shading = true;
+   }
+
+   return &pco_emit_nir_smp(b, &params)->def;
+}
+
+static nir_def *
+merge_depth_stencil(nir_builder *b,
+                    const struct pvr_tq_shader_properties *shader_props,
+                    const struct pvr_tq_frag_sh_reg_layout *sh_reg_layout,
+                    nir_def *src,
+                    enum pipe_format format,
+                    bool merge_depth,
+                    unsigned load_idx)
 {
    nir_def *dst;
    unsigned mask;
@@ -569,18 +614,25 @@ static nir_def *merge_depth_stencil(nir_builder *b,
    assert(format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ||
           format == PIPE_FORMAT_Z24_UNORM_S8_UINT);
 
-   dst = nir_load_output(b,
-                         format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? 2 : 1,
-                         32,
-                         nir_imm_int(b, 0),
-                         .base = 0,
-                         .dest_type = nir_type_invalid | 32,
-                         .io_semantics.location = FRAG_RESULT_DATA0 + load_idx,
-                         .io_semantics.num_slots = 1,
-                         .io_semantics.fb_fetch_output = true);
+   if (shader_props->merge_dst) {
+      dst = load_merge_dst(b,
+                           shader_props,
+                           sh_reg_layout,
+                           format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? 2 : 1);
+   } else {
+      dst = nir_load_output(b,
+                            format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? 2 : 1,
+                            32,
+                            nir_imm_int(b, 0),
+                            .base = 0,
+                            .dest_type = nir_type_invalid | 32,
+                            .io_semantics.location = FRAG_RESULT_DATA0 + load_idx,
+                            .io_semantics.num_slots = 1,
+                            .io_semantics.fb_fetch_output = true);
 
-   b->shader->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + load_idx);
-   b->shader->info.fs.uses_fbfetch_output = true;
+      b->shader->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + load_idx);
+      b->shader->info.fs.uses_fbfetch_output = true;
+   }
 
    if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
       if (merge_depth)
@@ -601,7 +653,7 @@ static nir_def *
 pvr_uscgen_tq_frag_pack(nir_builder *b,
                         unsigned *next_sh,
                         struct pvr_tq_frag_sh_reg_layout *sh_reg_layout,
-                        bool pick_component,
+                        const struct pvr_tq_shader_properties *shader_props,
                         nir_def *src,
                         enum pvr_transfer_pbe_pixel_src format,
                         unsigned load_idx)
@@ -630,7 +682,7 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
       return pack_int_value(b,
                             next_sh,
                             sh_reg_layout,
-                            pick_component,
+                            shader_props->pick_component,
                             src,
                             format);
 
@@ -653,6 +705,8 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D32S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D32S8_D32S8:
       return merge_depth_stencil(b,
+                                 shader_props,
+                                 sh_reg_layout,
                                  src,
                                  PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
                                  false,
@@ -660,6 +714,8 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32S8_D32S8:
       return merge_depth_stencil(b,
+                                 shader_props,
+                                 sh_reg_layout,
                                  src,
                                  PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
                                  true,
@@ -668,6 +724,8 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
       return merge_depth_stencil(b,
+                                 shader_props,
+                                 sh_reg_layout,
                                  src,
                                  PIPE_FORMAT_Z24_UNORM_S8_UINT,
                                  false,
@@ -677,6 +735,8 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32U_D24S8:
       return merge_depth_stencil(b,
+                                 shader_props,
+                                 sh_reg_layout,
                                  src,
                                  PIPE_FORMAT_Z24_UNORM_S8_UINT,
                                  true,
@@ -1097,7 +1157,7 @@ pco_shader *pvr_uscgen_tq(pco_ctx *ctx,
    loaded_data = pvr_uscgen_tq_frag_pack(&b,
                                          &next_sh,
                                          sh_reg_layout,
-                                         shader_props->pick_component,
+                                         shader_props,
                                          loaded_data,
                                          layer_props->pbe_format,
                                          0);

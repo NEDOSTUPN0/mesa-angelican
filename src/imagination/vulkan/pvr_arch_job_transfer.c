@@ -1664,6 +1664,10 @@ static inline VkResult pvr_image_state_set_codegen_defaults(
       break;
    }
 
+   /* The merge shader takes both words of the destination as they are. */
+   if (load > 0U && surface->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+      info.format = VK_FORMAT_R32G32_UINT;
+
    info.flags = 0U;
    info.base_level = 0U;
    info.mip_levels = 1U;
@@ -2936,6 +2940,11 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
          }
       }
 
+      state->shader_props.merge_dst =
+         (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) != 0U;
+      state->shader_props.merge_dst_msaa =
+         state->shader_props.merge_dst && transfer_cmd->dst.sample_count > 1U;
+
       if (state->empty_dst) {
          sh_reg_layout = &nop_sh_reg_layout;
          state->pds_shader_task_offset = device->nop_program.pds.data_offset;
@@ -2981,6 +2990,30 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
                                        dma_space);
       if (result != VK_SUCCESS)
          return result;
+
+      if (state->shader_props.merge_dst && !state->empty_dst) {
+         result = pvr_sampler_state_for_surface(dev_info,
+                                                &transfer_cmd->dst,
+                                                PVR_FILTER_POINT,
+                                                sh_reg_layout,
+                                                1U,
+                                                true,
+                                                dma_space);
+         if (result != VK_SUCCESS)
+            return result;
+
+         result = pvr_image_state_for_surface(ctx,
+                                              transfer_cmd,
+                                              &transfer_cmd->dst,
+                                              1U,
+                                              0U,
+                                              sh_reg_layout,
+                                              state,
+                                              1U,
+                                              dma_space);
+         if (result != VK_SUCCESS)
+            return result;
+      }
 
       pvr_dma_texture_floats(transfer_cmd, state, sh_reg_layout, dma_space);
 
@@ -5733,22 +5766,61 @@ static VkResult pvr_3d_copy_blit(struct pvr_transfer_ctx *ctx,
       return result;
    }
 
-   /* Route DS merge blits to Clip blit. Background object is used to preserve
-    * the unmerged channel.
+   /* Merging without the PBE byte mask (ERN 42064) is done in the shader, which
+    * samples the preserved aspect from the destination. Every pixel only reads
+    * itself before it is written, so this needs no copy of the destination.
+    *
+    * A fill becomes a blit from a single texel holding the clear value.
     */
-   if ((transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) != 0U) {
-      /* PBE byte mask could be used for DS merge with FastScale. Clearing the
-       * other channel on a DS merge requires Clip blit.
-       */
-      if (!PVR_HAS_ENHANCEMENT(dev_info, 42064) ||
-          ((transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U)) {
-         return pvr_reroute_to_clip(ctx,
-                                    active_cmd,
-                                    &active_cmd->scissor,
-                                    prep_data,
-                                    pass_idx,
-                                    finished_out);
+   if ((transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) != 0U &&
+       (transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_FILL) != 0U) {
+      struct pvr_transfer_cmd_source *src = &int_cmd.sources[0];
+      struct pvr_suballoc_bo *texel_bo;
+      uint32_t packed_color[4U] = { 0U };
+
+      assert(transfer_cmd->source_count == 0U);
+
+      if (transfer_cmd->dst.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+         packed_color[0U] = transfer_cmd->clear_color[0U].ui;
+         packed_color[1U] = transfer_cmd->clear_color[1U].ui & 0xFFU;
+      } else {
+         assert(transfer_cmd->dst.vk_format == VK_FORMAT_D24_UNORM_S8_UINT);
+         packed_color[0U] =
+            pvr_float_to_ufixed(transfer_cmd->clear_color[0U].f, 24) &
+            0xFFFFFFU;
+         packed_color[0U] |= (transfer_cmd->clear_color[1U].ui & 0xFFU) << 24;
       }
+
+      result = pvr_arch_cmd_buffer_upload_general(transfer_cmd->cmd_buffer,
+                                                  packed_color,
+                                                  sizeof(packed_color),
+                                                  &texel_bo);
+      if (result != VK_SUCCESS)
+         return result;
+
+      int_cmd = *transfer_cmd;
+      int_cmd.flags &= ~PVR_TRANSFER_CMD_FLAGS_FILL;
+      int_cmd.source_count = 1U;
+
+      *src = (struct pvr_transfer_cmd_source){
+         .surface = {
+            .dev_addr = texel_bo->dev_addr,
+            .width = 1U,
+            .height = 1U,
+            .stride = 1U,
+            .vk_format = transfer_cmd->dst.vk_format,
+            .mem_layout = PVR_MEMLAYOUT_LINEAR,
+            .sample_count = 1U,
+         },
+         .mapping_count = 1U,
+         .filter = PVR_FILTER_POINT,
+         .resolve_op = PVR_RESOLVE_BLEND,
+      };
+      src->mappings[0].src_rect.extent = (VkExtent2D){ 1U, 1U };
+      src->mappings[0].dst_rect = transfer_cmd->scissor;
+
+      active_cmd = &int_cmd;
+      state->filter[0] = PVR_FILTER_POINT;
    }
 
    return pvr_3d_copy_blit_core(ctx,

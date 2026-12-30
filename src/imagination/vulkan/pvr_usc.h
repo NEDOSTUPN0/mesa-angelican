@@ -67,6 +67,14 @@ struct pvr_tq_shader_properties {
    /* Sample specific channel of pixel. */
    bool pick_component;
 
+   /* Depth/stencil merge: sample the preserved aspect from the destination,
+    * bound as the second image, instead of reading it from the output registers.
+    */
+   bool merge_dst;
+
+   /* The destination of the merge is multisampled. */
+   bool merge_dst_msaa;
+
    struct pvr_tq_layer_properties {
       /* Controls whether we need to send the sample count to the TPU. */
       bool msaa;
