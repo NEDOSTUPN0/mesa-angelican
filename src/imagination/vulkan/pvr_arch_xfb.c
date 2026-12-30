@@ -882,6 +882,13 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
 
    xfb_state->is_active = false;
 
+   /* The end program reads the persistent temps of the PDS, which another
+    * context may overwrite between two geometry jobs. It has to run in the job
+    * that contains the draws.
+    */
+   if (state->gfx_pipeline->shader_state.xfb_shader_state.varying_count)
+      pvr_xfb_end(cmd_buffer);
+
    if (cmd_buffer->state.current_sub_cmd) {
       if (cmd_buffer->state.current_sub_cmd->type ==
           PVR_SUB_CMD_TYPE_GRAPHICS) {
@@ -913,9 +920,6 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
          cmd_buffer->state.current_sub_cmd->gfx.barrier_store = false;
       }
    }
-
-   if (state->gfx_pipeline->shader_state.xfb_shader_state.varying_count)
-      pvr_xfb_end(cmd_buffer);
 }
 
 static void

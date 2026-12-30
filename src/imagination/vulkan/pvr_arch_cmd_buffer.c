@@ -8563,7 +8563,13 @@ VkResult PVR_PER_ARCH(emit_xfb_sync_state)(
                                                  PVR_SUB_CMD_TYPE_GRAPHICS);
       if (result != VK_SUCCESS)
          return result;
-      do_end_dummy_sub_cmd = true;
+
+      /* The programs hand their state over in the persistent temps of the PDS.
+       * These only last as long as no other context runs a geometry job, so
+       * within a render pass the draws have to end up in the same job.
+       */
+      do_end_dummy_sub_cmd = !pvr_cmd_buffer_in_render_pass(cmd_buffer);
+      state->current_sub_cmd->gfx.empty_cmd = false;
    }
 
    sub_cmd = &state->current_sub_cmd->gfx;
