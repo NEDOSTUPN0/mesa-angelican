@@ -1459,6 +1459,11 @@ static VkResult pvr_isp_tiles(const struct pvr_device *device,
    pvr_csb_pack (&state->regs.isp_ctl, CR_ISP_CTL, reg) {
       reg.process_empty_tiles = true;
 
+      /* The TQ shaders expect pixel centres in the position registers; without
+       * this bit it depends on the firmware whether the 0.5 is added.
+       */
+      reg.sample_pos = true;
+
       if (PVR_HAS_FEATURE(dev_info, paired_tiles)) {
          if (state->pair_tiles == PVR_PAIRED_TILES_X) {
             reg.pair_tiles = true;
@@ -1955,12 +1960,7 @@ pvr_dma_texture_floats(const struct pvr_transfer_cmd *transfer_cmd,
             mem_ptr[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
                fui(tmp);
 
-            /* The shader scales the integer pixel position; map pixel centres
-             * instead, otherwise flipped blits are off by one texel and scaled
-             * ones are biased by half a destination pixel.
-             */
-            tmp = ((float)(consts[i]) + 0.5f * (float)nums[i] +
-                   (i == 1U ? offset : 0.0f)) /
+            tmp = ((float)(consts[i]) + (i == 1U ? offset : 0.0f)) /
                   (float)(denom[i]);
             mem_ptr[pvr_dynamic_const_reg_advance(sh_reg_layout, state)] =
                fui(tmp);
