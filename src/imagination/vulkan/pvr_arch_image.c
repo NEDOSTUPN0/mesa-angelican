@@ -121,6 +121,12 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.sample_count = image->vk.samples;
    info.addr = image->dev_addr;
 
+   /* The base layer of 2D views is a depth slice here. The slices are twiddled
+    * together, so they are selected with the third coordinate.
+    */
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D)
+      info.offset = 0;
+
    info.format = pCreateInfo->format;
    info.layer_size = plane->layer_size;
 
