@@ -35,6 +35,7 @@
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_blit.h"
 #include "pvr_bo.h"
+#include "pvr_border.h"
 #include "pvr_buffer.h"
 #include "pvr_clear.h"
 #include "pvr_common.h"
@@ -6186,7 +6187,8 @@ static VkResult pvr_setup_descriptor_mappings(
             break;
          }
 
-         case PVR_BUFFER_TYPE_POINT_SAMPLER: {
+         case PVR_BUFFER_TYPE_POINT_SAMPLER:
+         case PVR_BUFFER_TYPE_POINT_SAMPLER_MS: {
             uint64_t point_sampler_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
             pvr_csb_pack (&point_sampler_words[0],
                           TEXSTATE_SAMPLER_WORD0,
@@ -6199,6 +6201,10 @@ static VkResult pvr_setup_descriptor_mappings(
                sampler.magfilter = ROGUE_TEXSTATE_FILTER_POINT;
                sampler.maxlod = ROGUE_TEXSTATE_CLAMP_MAX;
                sampler.anisoctl = ROGUE_TEXSTATE_ANISOCTL_DISABLED;
+
+               if (special_buff_entry->buffer_type ==
+                   PVR_BUFFER_TYPE_POINT_SAMPLER_MS)
+                  sampler.bordercolor_index = PVR_BORDER_COLOR_TABLE_MS_INDEX;
             }
 
             pvr_csb_pack (&point_sampler_words[1],

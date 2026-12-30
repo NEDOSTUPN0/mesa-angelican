@@ -39,9 +39,18 @@
 #define PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES \
    (VK_BORDER_COLOR_INT_OPAQUE_WHITE + 1)
 
+/* The hardware multiplies the address of a border colour in the table with the
+ * number of samples of the image, i.e. both the index and the format. Fetches
+ * from multisampled images use this index, which leads to entries that are
+ * reserved for them and hold zeros in all formats.
+ */
+#define PVR_BORDER_COLOR_TABLE_MS_INDEX 4
+#define PVR_BORDER_COLOR_TABLE_NR_MS_ENTRIES 3
+
 #define PVR_BORDER_COLOR_TABLE_NR_CUSTOM_ENTRIES \
    (PVR_BORDER_COLOR_TABLE_NR_ENTRIES -          \
-    PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES)
+    PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES -  \
+    PVR_BORDER_COLOR_TABLE_NR_MS_ENTRIES)
 
 /* Forward declaration from "pvr_common.h" */
 struct pvr_sampler;

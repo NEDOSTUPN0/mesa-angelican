@@ -272,6 +272,7 @@ typedef struct _pco_common_data {
       bool side_effects; /** Whether the shader has side effects. */
       bool empty; /** Whether the shader is empty. */
       bool point_sampler; /** Whether the shader uses a point sampler. */
+      bool point_sampler_ms; /** Whether it reads multisampled images. */
       bool ia_sampler; /** Does the shader use an input attachment sampler? */
       bool usclib; /** Does the shader use usclib functions? */
    } uses;

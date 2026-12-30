@@ -1653,6 +1653,7 @@ void pvr_pds_generate_descriptor_upload_program(
       case PVR_BUFFER_TYPE_PUSH_CONSTS:
       case PVR_BUFFER_TYPE_BLEND_CONSTS:
       case PVR_BUFFER_TYPE_POINT_SAMPLER:
+      case PVR_BUFFER_TYPE_POINT_SAMPLER_MS:
       case PVR_BUFFER_TYPE_IA_SAMPLER:
       case PVR_BUFFER_TYPE_FRONT_FACE_OP:
       case PVR_BUFFER_TYPE_FS_META:

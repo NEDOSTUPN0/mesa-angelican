@@ -161,6 +161,7 @@ add_txf_sampler(nir_builder *b, nir_tex_instr *tex, pco_common_data *common)
       elem = nir_imm_int(b, 0);
 
       common->uses.point_sampler = true;
+      common->uses.point_sampler_ms |= tex->op == nir_texop_txf_ms;
    }
 
    tex->sampler_index = pco_pack_desc(desc_set, binding);

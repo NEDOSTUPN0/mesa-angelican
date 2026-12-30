@@ -575,7 +575,9 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
 
    if (data->common.point_sampler.count > 0) {
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
-         .type = PVR_BUFFER_TYPE_POINT_SAMPLER,
+         .type = data->common.uses.point_sampler_ms
+                    ? PVR_BUFFER_TYPE_POINT_SAMPLER_MS
+                    : PVR_BUFFER_TYPE_POINT_SAMPLER,
          .size_in_dwords = data->common.point_sampler.count,
          .destination = data->common.point_sampler.start,
       };

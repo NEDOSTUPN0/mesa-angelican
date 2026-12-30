@@ -621,6 +621,16 @@ VkResult pvr_arch_border_color_table_init(struct pvr_device *const device)
                                   PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES -
                                      1);
 
+   for (uint32_t samples = 2; samples <= 8; samples *= 2) {
+      const uint32_t index = PVR_BORDER_COLOR_TABLE_MS_INDEX * samples;
+
+      BITSET_CLEAR(table->unused_entries, index);
+      memset((struct pvr_border_color_table_entry *)table->table->bo->map +
+                index,
+             0,
+             sizeof(struct pvr_border_color_table_entry));
+   }
+
    for (uint32_t i = 0; i < PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES; i++) {
       const VkClearColorValue color = vk_border_color_value(i);
       const bool is_int = vk_border_color_is_int(i);
