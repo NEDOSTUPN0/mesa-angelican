@@ -1008,6 +1008,12 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->glsl_feature_level_compatibility =
    caps->glsl_feature_level = 460;
+   /* without this the ES 3.2 extensions depend on ARB_compute_shader, which needs
+    * bigger workgroups than ES
+    */
+   caps->essl_feature_level =
+      screen->info.feats.features.fragmentStoresAndAtomics &&
+      screen->info.props.limits.maxComputeWorkGroupInvocations >= 128 ? 320 : 300;
 
    caps->compute = true;
 
