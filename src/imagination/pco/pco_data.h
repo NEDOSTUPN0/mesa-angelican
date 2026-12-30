@@ -254,6 +254,7 @@ typedef struct _pco_common_data {
       bool usclib; /** Does the shader use usclib functions? */
    } uses;
 
+   bool io_lowered; /** Register offsets are in dwords. */
    bool robust_buffer_access;
    bool null_descriptor;
    bool image_2d_view_of_3d;

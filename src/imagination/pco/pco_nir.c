@@ -815,7 +815,10 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       NIR_PASS(progress, nir, nir_opt_load_store_vectorize, &vectorize_opts);
 
       NIR_PASS(progress, nir, nir_opt_shrink_stores, false);
-      NIR_PASS(progress, nir, nir_opt_shrink_vectors, true);
+      /* It can't skip the first components once pco_nir_lower_io has changed
+       * the offsets of registers from bytes to dwords.
+       */
+      NIR_PASS(progress, nir, nir_opt_shrink_vectors, !data->common.io_lowered);
 
       NIR_PASS(progress, nir, nir_opt_loop);
       NIR_PASS(progress, nir, nir_lower_alu_to_scalar, NULL, NULL);
@@ -1393,6 +1396,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                nir_lower_io_use_interpolated_input_intrinsics);
 
    nir_variable_mode vec_modes = nir->info.stage == MESA_SHADER_FRAGMENT
+   data->common.io_lowered = true;
                                     ? nir_var_shader_out
                                     : nir_var_shader_in;
    NIR_PASS(_, nir, nir_lower_io_to_scalar, vec_modes, NULL, NULL);
