@@ -3697,10 +3697,12 @@ zink_batch_rp(struct zink_context *ctx)
    }
    unsigned clear_buffers = begin_rendering(ctx, true);
    assert(!ctx->rp_changed);
-   if (ctx->unordered_blitting)
+   if (ctx->unordered_blitting) {
       ctx->bs->has_reordered_work = true;
-   else
+      ctx->bs->has_reordered_rp = true;
+   } else {
       ctx->bs->has_work = true;
+   }
 
    /* update the render-passes HUD query */
    ctx->hud.render_passes++;

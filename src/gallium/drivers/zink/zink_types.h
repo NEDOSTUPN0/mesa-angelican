@@ -690,6 +690,7 @@ struct zink_batch_state {
    /* these flags correspond to the matching cmdbufs */
    bool has_work;
    bool has_reordered_work;
+   bool has_reordered_rp; //reordered_cmdbuf contains a renderpass
    bool has_unsync;
 };
 

@@ -169,6 +169,7 @@ reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *
 
    bs->has_work = false;
    bs->has_reordered_work = false;
+   bs->has_reordered_rp = false;
    bs->has_unsync = false;
 }
 
@@ -816,11 +817,19 @@ submit_queue(void *data, void *gdata, int thread_index)
       VkMemoryBarrier mb;
       mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
       mb.pNext = NULL;
-      /* big sync hammer: everything here must complete before the main cmdbuf */
+      /* big sync hammer: everything here must complete before the main cmdbuf
+       *
+       * the source stages are limited to what this cmdbuf can contain: ALL_COMMANDS
+       * would also wait for the fragment work of previous batches, and a tiler could
+       * no longer run it in parallel with the vertex work of this batch
+       */
+      VkPipelineStageFlags src_stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      if (bs->has_reordered_rp)
+         src_stages |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
       mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
       mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
       VKSCR(CmdPipelineBarrier)(bs->reordered_cmdbuf,
-                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 src_stages,
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  0, 1, &mb, 0, NULL, 0, NULL);
       VRAM_ALLOC_LOOP(result,
