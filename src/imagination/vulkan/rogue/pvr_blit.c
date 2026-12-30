@@ -898,6 +898,34 @@ end_cmd_copy_image2:
    PVR_TRACE_END_TRANSFER(cmd_buffer);
 }
 
+/* The texture unit and the PBE address linear surfaces in units of 4 bytes, the
+ * copies of 8 and 16-bit texels can start anywhere. Start at the address below
+ * and move the rectangle instead, the texel unwind of the transfer code needs
+ * the clip blit that hangs the GPU. The surface can get wider than its stride:
+ * only the texels inside the rectangle are accessed.
+ */
+static void pvr_align_buffer_surface(struct pvr_transfer_cmd_surface *surface,
+                                     VkRect2D *rect)
+{
+   const uint32_t unaligned = surface->dev_addr.addr & 3U;
+   uint32_t texels;
+
+   if (!unaligned)
+      return;
+
+   assert(surface->mem_layout == PVR_MEMLAYOUT_LINEAR);
+   assert(unaligned % vk_format_get_blocksize(surface->vk_format) == 0U);
+
+   texels = unaligned / vk_format_get_blocksize(surface->vk_format);
+
+   surface->dev_addr.addr -= unaligned;
+   surface->width += texels;
+   rect->offset.x += texels;
+
+   if (surface->height == 1U)
+      surface->stride = MAX2(surface->stride, surface->width);
+}
+
 VkResult
 pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const pvr_dev_addr_t buffer_dev_addr,
@@ -971,6 +999,9 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
             region->imageExtent.width,
             region->imageExtent.height,
             row_length_in_texels);
+
+         pvr_align_buffer_surface(&transfer_cmd->sources[0].surface,
+                                  &transfer_cmd->sources[0].mappings[0].src_rect);
 
          transfer_cmd->sources[0].surface.sample_count = image->vk.samples;
          transfer_cmd->sources[0].surface.depth = 1;
@@ -1195,6 +1226,8 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                row_src_rect.extent.height = 1U;
                row_dst_rect.extent.height = 1U;
             }
+
+            pvr_align_buffer_surface(&row_dst, &row_dst_rect);
 
             /* TODO: See if we can allocate all the transfer cmds in one go. */
             transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);

@@ -758,7 +758,19 @@ pvr_mem_layout_spec(const struct pvr_transfer_cmd_surface *surface,
       if (!pvr_is_surface_aligned(*dev_addr_out, is_input, bpp))
          return vk_error(NULL, VK_ERROR_FORMAT_NOT_SUPPORTED);
 
-      if (unsigned_stride < *width_out)
+      /* Copies from unaligned buffers read a rectangle that starts inside the
+       * surface and ends in the next row, see pvr_align_buffer_surface().
+       */
+      if (!is_input && *height_out > 1U &&
+          unsigned_stride + ROGUE_PBESTATE_STATE_WORD0_ADDRESS_LOW_ALIGNMENT <=
+             *width_out) {
+         return vk_error(NULL, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      }
+
+      if (is_input &&
+          unsigned_stride +
+                ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_TEXADDR_ALIGNMENT <=
+             *width_out)
          return vk_error(NULL, VK_ERROR_FORMAT_NOT_SUPPORTED);
 
       if (!is_input) {
