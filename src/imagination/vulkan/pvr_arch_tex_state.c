@@ -256,10 +256,17 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
          if (info->flags & PVR_TEXFLAGS_BUFFER)
             word1.mipmaps_present = false;
 
-         if (PVR_HAS_FEATURE(dev_info, tpu_image_state_v2) &&
-             vk_format_is_compressed(info->format))
-            word1.tpu_image_state_v2_compression_mode =
-               ROGUE_TEXSTATE_COMPRESSION_MODE_TPU;
+         if (vk_format_is_compressed(info->format)) {
+            if (PVR_HAS_FEATURE(dev_info, tpu_image_state_v2)) {
+               word1.tpu_image_state_v2_compression_mode =
+                  ROGUE_TEXSTATE_COMPRESSION_MODE_TPU;
+            } else {
+               /* The same bit: it selects the compressed formats as long as
+                * frame buffer compression is off.
+                */
+               word1.frame_buffer_compression_addressing_mode = true;
+            }
+         }
       }
    } else {
       pvr_csb_pack (&state->words[1], TEXSTATE_IMAGE_WORD1, word1) {
@@ -298,10 +305,17 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
          if (vk_format_is_alpha_on_msb(info->format))
             word1.alpha_msb = true;
 
-         if (PVR_HAS_FEATURE(dev_info, tpu_image_state_v2) &&
-             vk_format_is_compressed(info->format))
-            word1.tpu_image_state_v2_compression_mode =
-               ROGUE_TEXSTATE_COMPRESSION_MODE_TPU;
+         if (vk_format_is_compressed(info->format)) {
+            if (PVR_HAS_FEATURE(dev_info, tpu_image_state_v2)) {
+               word1.tpu_image_state_v2_compression_mode =
+                  ROGUE_TEXSTATE_COMPRESSION_MODE_TPU;
+            } else {
+               /* The same bit: it selects the compressed formats as long as
+                * frame buffer compression is off.
+                */
+               word1.frame_buffer_compression_addressing_mode = true;
+            }
+         }
       }
    }
 
