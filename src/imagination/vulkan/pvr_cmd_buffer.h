@@ -303,8 +303,6 @@ struct pvr_sub_cmd {
        */
       bool owned : 1;
       bool is_dynamic_render : 1;
-      bool is_suspend : 1;
-      bool is_resume : 1;
    };
 
    /* struct pvr_query_op */
@@ -345,8 +343,6 @@ struct pvr_render_pass_info {
    uint32_t isp_userpass;
 
    bool dynamic_render;
-   bool suspend;
-   bool resume;
 };
 
 struct pvr_ppp_state {
@@ -654,9 +650,11 @@ pvr_cmd_buffer_set_error_unwarned(struct pvr_cmd_buffer *cmd_buffer,
 }
 
 static inline bool pvr_sub_cmd_gfx_requires_split_submit(
+   const struct pvr_device_info *const dev_info,
    const struct pvr_sub_cmd_gfx *const sub_cmd)
 {
-   return sub_cmd->job.run_frag && sub_cmd->rstate->layers > 1;
+   return sub_cmd->job.run_frag && sub_cmd->rstate->layers > 1 &&
+          !pvr_device_has_single_kick_rta(dev_info);
 }
 
 VkResult

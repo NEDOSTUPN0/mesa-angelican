@@ -81,6 +81,15 @@ struct pvr_render_state {
    struct pvr_spm_bgobj_state *spm_bgobj_state_per_render;
 };
 
+/* Distance in bytes between the layers of the scratch buffer, 0 if there is
+ * only one.
+ */
+static inline uint64_t
+pvr_render_state_scratch_layer_stride(const struct pvr_render_state *rstate)
+{
+   return rstate->layers > 1 ? rstate->scratch_buffer_size / rstate->layers : 0;
+}
+
 struct pvr_framebuffer {
    struct vk_object_base base;
 

@@ -35,6 +35,11 @@ struct pvr_eot_props {
    unsigned num_output_regs;
 
    uint64_t tile_buffer_addrs[PVR_MAX_COLOR_ATTACHMENTS];
+
+   /* Distance in bytes between the layers of each surface, 0 if the render has
+    * a single layer. Not supported together with shared_words.
+    */
+   uint64_t layer_strides[PVR_MAX_COLOR_ATTACHMENTS];
 };
 
 nir_shader *pvr_usc_fs_pfo_passthrough_nir (pco_ctx *ctx);
@@ -253,12 +258,19 @@ static inline unsigned pvr_uscgen_spm_buffer_data(unsigned buffer_index,
    UNREACHABLE("");
 }
 
+/* The distance in bytes between the layers of the scratch buffer. */
 static inline unsigned
-pvr_uscgen_spm_load_data_size(struct pvr_spm_load_props *props)
+pvr_uscgen_spm_layer_stride_data(const struct pvr_spm_load_props *props)
 {
    return PVR_SPM_LOAD_DATA_BUF_TEX_0 +
           props->tile_buffer_count * (ROGUE_NUM_TEXSTATE_DWORDS +
                                       (sizeof(uint64_t) / sizeof(uint32_t)));
+}
+
+static inline unsigned
+pvr_uscgen_spm_load_data_size(const struct pvr_spm_load_props *props)
+{
+   return pvr_uscgen_spm_layer_stride_data(props) + 1;
 }
 
 pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props);

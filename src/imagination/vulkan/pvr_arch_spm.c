@@ -41,7 +41,8 @@ uint64_t pvr_arch_spm_scratch_buffer_calc_required_size(
    uint32_t render_count,
    uint32_t sample_count,
    uint32_t framebuffer_width,
-   uint32_t framebuffer_height)
+   uint32_t framebuffer_height,
+   uint32_t layers)
 {
    uint64_t dwords_per_pixel;
    uint64_t buffer_size;
@@ -70,6 +71,9 @@ uint64_t pvr_arch_spm_scratch_buffer_calc_required_size(
                            ROGUE_CR_PBE_WORD0_MRT0_LINESTRIDE_ALIGNMENT);
    buffer_size *=
       (uint64_t)framebuffer_height * PVR_DW_TO_BYTES(dwords_per_pixel);
+
+   if (layers > 1)
+      buffer_size = ALIGN_POT(buffer_size, ROGUE_BIF_PM_PHYSICAL_PAGE_SIZE) * layers;
 
    return buffer_size;
 }
@@ -592,6 +596,9 @@ VkResult pvr_arch_spm_init_eot_state(
 
    memcpy(props.tile_buffer_addrs, tile_buffer_addrs, sizeof(tile_buffer_addrs));
 
+   for (uint32_t i = 0; i < total_render_target_used; i++)
+      props.layer_strides[i] = pvr_render_state_scratch_layer_stride(rstate);
+
    eot = pvr_usc_eot(device->pdevice->pco_ctx, &props, dev_info);
    usc_temp_count = pco_shader_data(eot)->common.temps;
 
@@ -652,9 +659,7 @@ pvr_spm_setup_texture_state_words(struct pvr_device *device,
       ALIGN_POT(framebuffer_size.width,
                 ROGUE_CR_PBE_WORD0_MRT0_LINESTRIDE_ALIGNMENT);
 
-   /* We can ignore the framebuffer's layer count since we only support
-    * writing to layer 0.
-    */
+   /* The load shader adds the offset of the layer to the address. */
    struct pvr_texture_state_info info = {
       .format = pvr_get_format_from_dword_count(dword_count),
       .mem_layout = PVR_MEMLAYOUT_LINEAR,
@@ -838,6 +843,9 @@ VkResult pvr_arch_spm_init_bgobj_state(
 
    pvr_csb_pack (&descriptor->words[1], TEXSTATE_SAMPLER_WORD1, sampler) {}
 
+   mem_ptr[pvr_uscgen_spm_layer_stride_data(&props)] =
+      pvr_render_state_scratch_layer_stride(rstate);
+
    uint64_t mem_used = 0;
    /* Setup image descriptor for reg output. */
    result =
@@ -881,7 +889,7 @@ VkResult pvr_arch_spm_init_bgobj_state(
       device,
       load_program_state->pds_texture_program_data_size,
       spm_bgobj_state->consts_buffer,
-      consts_buffer_size,
+      pvr_uscgen_spm_load_data_size(&props),
       &pds_texture_data_upload);
    if (result != VK_SUCCESS)
       goto err_free_consts_buffer;

@@ -114,7 +114,8 @@ uint64_t PVR_PER_ARCH(spm_scratch_buffer_calc_required_size)(
    uint32_t render_count,
    uint32_t sample_count,
    uint32_t framebuffer_width,
-   uint32_t framebuffer_height);
+   uint32_t framebuffer_height,
+   uint32_t layers);
 
 #   define pvr_arch_spm_scratch_buffer_calc_required_size \
       PVR_PER_ARCH(spm_scratch_buffer_calc_required_size)

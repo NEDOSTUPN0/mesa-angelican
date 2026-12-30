@@ -148,6 +148,14 @@ enum pvr_device_arch {
 #define PVR_HAS_FEATURE(dev_info, feature) ((dev_info)->features.has_##feature)
 
 /**
+ * Whether a render target array is drawn by a single geometry kick that isn't
+ * flagged as the last one. The terminating second kick locks up these GPUs.
+ */
+#define pvr_device_has_single_kick_rta(dev_info)                              \
+   (PVR_HAS_FEATURE(dev_info, gs_rta_support) &&                              \
+    PVR_GET_FEATURE_VALUE(dev_info, simple_parameter_format_version, 0) == 1)
+
+/**
  * Gets a physical device feature value if feature is supported.
  *
  * Feature names are derived from those found in #pvr_device_features by

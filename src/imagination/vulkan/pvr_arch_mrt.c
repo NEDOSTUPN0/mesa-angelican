@@ -309,6 +309,8 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
 
    assert(dr_info->hw_render.color_init_count <=
           PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS);
+   load_op->clears_loads_state.layered = rp_info->rstate->layers > 1;
+
    for (unsigned i = 0; i < dr_info->hw_render.color_init_count; i++) {
       const struct pvr_renderpass_colorinit *color_init =
          &dr_info->hw_render.color_init[i];

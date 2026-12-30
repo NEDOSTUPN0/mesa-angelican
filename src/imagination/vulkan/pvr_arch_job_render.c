@@ -737,6 +737,20 @@ err_vk_free_rt_dataset:
    return result;
 }
 
+/* The render of an array has to go through all of its layers, which the firmware
+ * only does as long as the geometry isn't marked as complete.
+ */
+static bool
+pvr_render_job_ends_geometry(const struct pvr_device_info *const dev_info,
+                             const struct pvr_render_job *const job)
+{
+   const struct pvr_rt_dataset *const rt_dataset =
+      job->view_state.rt_datasets[job->view_state.view_index];
+
+   return job->geometry_terminate &&
+          !(rt_dataset->layers > 1 && pvr_device_has_single_kick_rta(dev_info));
+}
+
 static void pvr_geom_state_stream_init(struct pvr_render_ctx *ctx,
                                        struct pvr_render_job *job,
                                        struct pvr_winsys_geometry_state *state)
@@ -772,7 +786,7 @@ static void pvr_geom_state_stream_init(struct pvr_render_ctx *ctx,
    pvr_csb_pack (stream_ptr, CR_TE_PSG, value) {
       struct pvr_rt_dataset *rt_dataset =
          job->view_state.rt_datasets[job->view_state.view_index];
-      value.completeonterminate = job->geometry_terminate;
+      value.completeonterminate = pvr_render_job_ends_geometry(dev_info, job);
 
       value.region_stride = rt_dataset->rgn_headers_stride /
                             ROGUE_CR_TE_PSG_REGION_STRIDE_UNIT_SIZE;
@@ -846,13 +860,14 @@ pvr_geom_state_stream_ext_init(struct pvr_render_ctx *ctx,
 }
 
 static void
-pvr_geom_state_flags_init(const struct pvr_render_job *const job,
+pvr_geom_state_flags_init(const struct pvr_device_info *const dev_info,
+                          const struct pvr_render_job *const job,
                           struct pvr_winsys_geometry_state_flags *flags)
 {
    *flags = (struct pvr_winsys_geometry_state_flags){
       .is_first_geometry =
          !job->view_state.rt_datasets[job->view_state.view_index]->need_frag,
-      .is_last_geometry = job->geometry_terminate,
+      .is_last_geometry = pvr_render_job_ends_geometry(dev_info, job),
       .use_single_core = job->frag_uses_atomic_ops,
    };
 }
@@ -867,7 +882,9 @@ pvr_render_job_ws_geometry_state_init(struct pvr_render_ctx *ctx,
    pvr_geom_state_stream_ext_init(ctx, job, state);
 
    state->wait = wait;
-   pvr_geom_state_flags_init(job, &state->flags);
+   pvr_geom_state_flags_init(&ctx->device->pdevice->dev_info,
+                             job,
+                             &state->flags);
 }
 
 static inline uint32_t pvr_frag_km_stream_pbe_reg_words_offset(
@@ -1398,14 +1415,6 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
       pvr_frag_km_stream_pbe_reg_words_offset(dev_info);
    const uint32_t eot_data_addr_byte_offset =
       pvr_frag_km_stream_pds_eot_data_addr_offset(dev_info);
-   const uint32_t view_index =
-      job->view_state.force_pds_pixel_event_data_offset_zero
-         ? 0
-         : job->view_state.view_index;
-   const uint32_t pr_pds_pixel_event_data_offset =
-      job->view_state.use_pds_pixel_event_data_offset
-         ? job->view_state.view[view_index].pds_pixel_event_data_offset
-         : job->pr_pds_pixel_event_data_offset;
 
    /* Massive copy :( */
    *state = *frag;
@@ -1424,7 +1433,7 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
    pvr_csb_pack ((uint32_t *)&state->fw_stream[eot_data_addr_byte_offset],
                  CR_EVENT_PIXEL_PDS_DATA,
                  eot_pds_data) {
-      eot_pds_data.addr = PVR_DEV_ADDR(pr_pds_pixel_event_data_offset);
+      eot_pds_data.addr = PVR_DEV_ADDR(job->pr_pds_pixel_event_data_offset);
    }
 }
 

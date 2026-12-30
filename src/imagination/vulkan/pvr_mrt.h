@@ -129,6 +129,9 @@ struct pvr_load_op {
 
       uint16_t unresolved_msaa_mask;
 
+      /* The render may have several layers, each loads its own. */
+      bool layered;
+
       /* The format to write to the output regs. */
       VkFormat dest_vk_format[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
 

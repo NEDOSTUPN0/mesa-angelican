@@ -58,6 +58,13 @@ enum pvr_static_clear_ppp_pds_state_type {
 
 #define PVR_PDS_STATE_LENGTH (PVR_STATIC_CLEAR_PPP_PDS_TYPE_TEXTUREDATABASE + 1)
 
+/* The geometry pipeline hangs when pretransformed vertices have a render target
+ * index, so the ones that need it are scaled by this to get to clip space. It's
+ * a power of two that is bigger than half of the biggest framebuffer to be
+ * exact.
+ */
+#define PVR_CLEAR_VIEWPORT_SCALE 8192.0f
+
 #define PVR_STATIC_CLEAR_VARIANT_COUNT (VK_IMAGE_ASPECT_STENCIL_BIT << 1U)
 
 struct pvr_bo;
@@ -70,6 +77,10 @@ struct pvr_static_clear_ppp_base {
    uint32_t wclamp;
    uint32_t varying_word[3];
    uint32_t ppp_ctrl;
+   /* For vertices that have to be transformed, see
+    * PVR_CLEAR_VIEWPORT_SCALE.
+    */
+   uint32_t ppp_ctrl_transform;
    uint32_t stream_out0;
 };
 
@@ -99,6 +110,9 @@ struct pvr_static_clear_ppp_template {
       struct ROGUE_TA_REGION_CLIP1 region_clip1;
 
       struct ROGUE_TA_OUTPUT_SEL output_sel;
+
+      /* The vertices are in clip space instead of being pretransformed. */
+      bool transform;
    } config;
 };
 
@@ -109,6 +123,9 @@ struct pvr_device_static_clear_state {
 
    /* Only valid if PVR_HAS_FEATURE(dev_info, gs_rta_support). */
    struct pvr_suballoc_bo *usc_multi_layer_vertex_shader_bo;
+   struct pvr_suballoc_bo *multi_layer_vertices_bo;
+   struct pvr_pds_upload multi_layer_pds;
+   uint32_t multi_layer_pds_temps;
 
    struct pvr_static_clear_ppp_base ppp_base;
    /* Indexable using VkImageAspectFlags. */
@@ -213,6 +230,7 @@ void pvr_pack_clear_vdm_state(const struct pvr_device_info *const dev_info,
 VkResult pvr_clear_vertices_upload(struct pvr_device *device,
                                    const VkRect2D *rect,
                                    float depth,
+                                   bool transform,
                                    struct pvr_suballoc_bo **const pvr_bo_out);
 
 #endif /* PVR_CLEAR_H */

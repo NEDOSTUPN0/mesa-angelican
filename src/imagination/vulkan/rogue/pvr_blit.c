@@ -2070,6 +2070,7 @@ static VkResult pvr_clear_color_attachment_static(
       template.config.output_sel.rhw_pres = true;
       template.config.output_sel.render_tgt_pres = true;
       template.config.output_sel.vtxsize = 4 + 1;
+      template.config.transform = true;
    }
 
    result = pvr_emit_ppp_from_template(
@@ -2484,6 +2485,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
             template.config.output_sel.rhw_pres = true;
             template.config.output_sel.render_tgt_pres = true;
             template.config.output_sel.vtxsize = 4 + 1;
+            template.config.transform = true;
          }
 
          result = pvr_emit_ppp_from_template(&sub_cmd->control_stream,
@@ -2568,6 +2570,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          result = pvr_clear_vertices_upload(cmd_buffer->device,
                                             &clear_rect->rect,
                                             depth,
+                                            vs_has_rt_id_output,
                                             &vertices_bo);
          if (result != VK_SUCCESS) {
             pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);

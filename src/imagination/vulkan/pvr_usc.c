@@ -226,6 +226,9 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
       _mesa_blake3_update(&blake3_ctx,
                           props->tile_buffer_addrs,
                           sizeof(props->tile_buffer_addrs));
+      _mesa_blake3_update(&blake3_ctx,
+                          props->layer_strides,
+                          sizeof(props->layer_strides));
       _mesa_blake3_final(&blake3_ctx, cache_key);
 
       pco_shader *cached = pvr_usc_cache_lookup(ctx, cache_key, NULL);
@@ -309,6 +312,20 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
          unsigned state_off = u * ROGUE_NUM_PBESTATE_STATE_WORDS;
          state0 = nir_imm_int(&b, props->state_words[state_off]);
          state1 = nir_imm_int(&b, props->state_words[state_off + 1]);
+      }
+
+      if (props->layer_strides[u]) {
+         /* The state holds the address in dwords: the low 32 bits are in word 0
+          * and the high bits at the bottom of word 1.
+          */
+         assert(!(props->layer_strides[u] & 3));
+         nir_def *offset = nir_imul_imm(&b,
+                                        nir_load_layer_id(&b),
+                                        props->layer_strides[u] >> 2);
+         nir_def *state = nir_uadd64_32(&b, state0, state1, offset);
+
+         state0 = nir_channel(&b, state, 0);
+         state1 = nir_channel(&b, state, 1);
       }
 
       last_emit = nir_emitpix_pco(&b, state0, state1);
@@ -1230,6 +1247,22 @@ static inline VkFormat pvr_uscgen_format_for_accum(VkFormat vk_format)
    UNREACHABLE("");
 }
 
+/* Makes a sample read the layer that is being rendered. */
+static void pvr_uscgen_offset_smp_by_layer(nir_builder *b,
+                                           pco_smp_params *params,
+                                           nir_def *layer_stride)
+{
+   nir_def *offset = nir_imul(b, nir_load_layer_id(b), layer_stride);
+   nir_def *base = usclib_tex_state_address(b, params->tex_state);
+   nir_def *addr = nir_uadd64_32(b,
+                                 nir_channel(b, base, 0),
+                                 nir_channel(b, base, 1),
+                                 offset);
+
+   params->addr_lo = nir_channel(b, addr, 0);
+   params->addr_hi = nir_channel(b, addr, 1);
+}
+
 pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
 {
    unsigned rt_mask = load_op->clears_loads_state.rt_clear_mask |
@@ -1252,6 +1285,7 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          load_op->clears_loads_state.rt_2d_view_3d_mask,
          load_op->clears_loads_state.unresolved_msaa_mask,
          (uint32_t)load_op->clears_loads_state.depth_clear_to_reg,
+         load_op->clears_loads_state.layered,
       };
 
       if (depth_to_reg)
@@ -1494,6 +1528,12 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             params.coords = nir_pad_vector(&b, params.coords, 3);
             nir_def *z_slice = nir_channel(&b, tex_meta, PCO_IMAGE_META_Z_SLICE);
             params.coords = nir_vector_insert_imm(&b, params.coords, z_slice, 2);
+         } else if (load_op->clears_loads_state.layered) {
+            pvr_uscgen_offset_smp_by_layer(
+               &b,
+               &params,
+               nir_channel(&b, tex_meta, PCO_IMAGE_META_LAYER_SIZE));
+            data.common.uses.usclib = true;
          }
 
          nir_intrinsic_instr *smp = pco_emit_nir_smp(&b, &params);
@@ -1677,6 +1717,12 @@ pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
       .ms_index = ms_index,
    };
 
+   nir_def *layer_stride =
+      nir_load_preamble(&b,
+                        1,
+                        32,
+                        .base = pvr_uscgen_spm_layer_stride_data(props));
+
    nir_def *valid_mask = nir_load_savmsk_vm_pco(&b);
    nir_intrinsic_instr *smp;
 
@@ -1689,6 +1735,7 @@ pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
       params.tex_state =
          nir_load_preamble(&b, ROGUE_NUM_TEXSTATE_DWORDS, 32, .base = tex_base);
       params.sample_components = 4;
+      pvr_uscgen_offset_smp_by_layer(&b, &params, layer_stride);
 
       smp = pco_emit_nir_smp(&b, &params);
 
@@ -1748,6 +1795,8 @@ pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
                                         32,
                                         .base = PVR_SPM_LOAD_DATA_REG_TEX);
    params.sample_components = props->output_reg_count;
+   pvr_uscgen_offset_smp_by_layer(&b, &params, layer_stride);
+   data.common.uses.usclib = true;
 
    smp = pco_emit_nir_smp(&b, &params);
 

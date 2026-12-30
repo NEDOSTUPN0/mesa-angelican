@@ -60,6 +60,9 @@ VkResult PVR_PER_ARCH(ppp_state_create)(struct pvr_device *device,
    }
 
    pvr_csb_pack (&ppp_state[2], TA_STATE_TERMINATE1, term1) {
+      /* This also terminates the other render targets of an array. Terminating
+       * them one by one makes the GPU lock up after about 150 layers.
+       */
       term1.render_target = 0;
       term1.clip_left = 0;
    }
@@ -218,7 +221,8 @@ pvr_render_pass_get_scratch_buffer_size(struct pvr_device *device,
       pass->hw_setup->render_count,
       pass->max_sample_count,
       rstate->width,
-      rstate->height);
+      rstate->height,
+      rstate->layers);
 }
 
 VkResult

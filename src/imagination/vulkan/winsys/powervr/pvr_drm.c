@@ -339,6 +339,20 @@ pvr_drm_winsys_device_info_init(struct pvr_winsys *ws,
       goto err_out;
    }
 
+   /* Render target arrays need the kernel to make the firmware start each
+    * render with the first layer, see pvr_device_has_single_kick_rta().
+    */
+   if (pvr_device_has_single_kick_rta(dev_info)) {
+      drmVersionPtr version = drmGetVersion(ws->render_fd);
+
+      if (!version || (version->version_major == 1 &&
+                       version->version_minor == 0 &&
+                       version->version_patchlevel < 1))
+         dev_info->features.has_gs_rta_support = false;
+
+      drmFreeVersion(version);
+   }
+
    /* TODO: When kernel support is added, fetch the actual core count. */
    if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support))
       pvr_finishme("Core count fetching is unimplemented. Setting 1 for now.");

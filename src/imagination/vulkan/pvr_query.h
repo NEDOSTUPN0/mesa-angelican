@@ -92,7 +92,6 @@ struct pvr_query_info {
 
    struct {
       bool is_dynamic_render : 1;
-      bool is_suspend : 1;
    };
 
    union {

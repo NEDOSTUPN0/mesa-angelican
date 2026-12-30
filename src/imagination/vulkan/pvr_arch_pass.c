@@ -163,6 +163,9 @@ pvr_subpass_load_op_init(struct pvr_device *device,
 
    load_op->clears_loads_state.depth_clear_to_reg = PVR_NO_DEPTH_CLEAR_TO_REG;
 
+   /* The number of layers is only known with the framebuffer. */
+   load_op->clears_loads_state.layered = !pass->multiview_enabled;
+
    if (hw_subpass->z_replicate != -1) {
       const int32_t z_replicate = hw_subpass->z_replicate;
 
@@ -292,6 +295,9 @@ static VkResult pvr_render_load_op_init(
    const struct pvr_per_view_attachment_first_use_info *first_use_info)
 {
    load_op->clears_loads_state.depth_clear_to_reg = PVR_NO_DEPTH_CLEAR_TO_REG;
+
+   /* The number of layers is only known with the framebuffer. */
+   load_op->clears_loads_state.layered = !pass->multiview_enabled;
 
    assert(hw_render->color_init_count <= PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS);
    for (uint32_t i = 0; i < hw_render->color_init_count; i++) {

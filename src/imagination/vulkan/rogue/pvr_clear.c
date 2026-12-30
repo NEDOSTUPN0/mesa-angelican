@@ -66,6 +66,12 @@ static void pvr_device_setup_graphics_static_clear_ppp_base(
       ppp_ctrl.cullmode = ROGUE_TA_CULLMODE_NO_CULLING;
    }
 
+   pvr_csb_pack (&base->ppp_ctrl_transform, TA_STATE_PPP_CTRL, ppp_ctrl) {
+      ppp_ctrl.wclampen = true;
+      ppp_ctrl.clip_mode = ROGUE_TA_CLIP_MODE_NO_FRONT_OR_REAR;
+      ppp_ctrl.cullmode = ROGUE_TA_CULLMODE_NO_CULLING;
+   }
+
    /* clang-format off */
    pvr_csb_pack (&base->stream_out0, TA_STATE_STREAM_OUT0, stream_out0);
    /* clang-format on */
@@ -146,6 +152,8 @@ static void pvr_device_setup_graphics_static_clear_ppp_templates(
       template->config.output_sel.vtxsize = 4;
       template->config.output_sel.rhw_pres = true;
 
+      template->config.transform = false;
+
 #undef CS_HEADER
    }
 }
@@ -175,7 +183,8 @@ VkResult pvr_emit_ppp_from_template(
       pvr_cmd_length(TA_WCLAMP) + pvr_cmd_length(TA_OUTPUT_SEL) +
       pvr_cmd_length(TA_STATE_VARYING0) + pvr_cmd_length(TA_STATE_VARYING1) +
       pvr_cmd_length(TA_STATE_VARYING2) + pvr_cmd_length(TA_STATE_PPP_CTRL) +
-      pvr_cmd_length(TA_STATE_STREAM_OUT0);
+      pvr_cmd_length(TA_STATE_STREAM_OUT0) +
+      (template->config.transform ? 6 : 0);
 
    struct pvr_device *const device = csb->device;
    const uint32_t cache_line_size =
@@ -183,8 +192,18 @@ VkResult pvr_emit_ppp_from_template(
    const struct pvr_static_clear_ppp_base *const base =
       &device->static_clear_state->ppp_base;
    struct pvr_suballoc_bo *pvr_bo;
+   uint32_t header = template->header;
    uint32_t *stream;
    VkResult result;
+
+   if (template->config.transform) {
+      uint32_t viewport_header;
+
+      pvr_csb_pack (&viewport_header, TA_STATE_HEADER, value) {
+         value.pres_viewport = true;
+      }
+      header |= viewport_header;
+   }
 
    result = pvr_bo_suballoc(&device->suballoc_general,
                             PVR_DW_TO_BYTES(dword_count),
@@ -198,7 +217,7 @@ VkResult pvr_emit_ppp_from_template(
 
    stream = (uint32_t *)pvr_bo_suballoc_get_map_addr(pvr_bo);
 
-   pvr_csb_write_value(stream, TA_STATE_HEADER, template->header);
+   pvr_csb_write_value(stream, TA_STATE_HEADER, header);
    pvr_csb_write_struct(stream, TA_STATE_ISPCTL, &template->config.ispctl);
    pvr_csb_write_struct(stream, TA_STATE_ISPA, &template->config.ispa);
    pvr_csb_write_value(stream, TA_STATE_ISPB, template->ispb);
@@ -216,12 +235,24 @@ VkResult pvr_emit_ppp_from_template(
    pvr_csb_write_struct(stream,
                         TA_REGION_CLIP1,
                         &template->config.region_clip1);
+   if (template->config.transform) {
+      for (uint32_t i = 0; i < 2; i++) {
+         *stream++ = fui(PVR_CLEAR_VIEWPORT_SCALE);
+         *stream++ = fui(PVR_CLEAR_VIEWPORT_SCALE);
+      }
+      *stream++ = fui(0.0f);
+      *stream++ = fui(1.0f);
+   }
+
    pvr_csb_write_value(stream, TA_WCLAMP, base->wclamp);
    pvr_csb_write_struct(stream, TA_OUTPUT_SEL, &template->config.output_sel);
    pvr_csb_write_value(stream, TA_STATE_VARYING0, base->varying_word[0]);
    pvr_csb_write_value(stream, TA_STATE_VARYING1, base->varying_word[1]);
    pvr_csb_write_value(stream, TA_STATE_VARYING2, base->varying_word[2]);
-   pvr_csb_write_value(stream, TA_STATE_PPP_CTRL, base->ppp_ctrl);
+   pvr_csb_write_value(stream,
+                       TA_STATE_PPP_CTRL,
+                       template->config.transform ? base->ppp_ctrl_transform
+                                                  : base->ppp_ctrl);
    pvr_csb_write_value(stream, TA_STATE_STREAM_OUT0, base->stream_out0);
 
    assert((uint64_t)(stream - (uint32_t *)pvr_bo_suballoc_get_map_addr(
@@ -442,12 +473,17 @@ pvr_device_finish_clear_attachment_programs(struct pvr_device *device)
 VkResult pvr_clear_vertices_upload(struct pvr_device *device,
                                    const VkRect2D *rect,
                                    float depth,
+                                   bool transform,
                                    struct pvr_suballoc_bo **const pvr_bo_out)
 {
-   const float y1 = (float)(rect->offset.y + rect->extent.height);
-   const float x1 = (float)(rect->offset.x + rect->extent.width);
-   const float y0 = (float)rect->offset.y;
-   const float x0 = (float)rect->offset.x;
+   const float scale = transform ? 1.0f / PVR_CLEAR_VIEWPORT_SCALE : 1.0f;
+   const float offset = transform ? -1.0f : 0.0f;
+   const float y1 =
+      (float)(rect->offset.y + rect->extent.height) * scale + offset;
+   const float x1 =
+      (float)(rect->offset.x + rect->extent.width) * scale + offset;
+   const float y0 = (float)rect->offset.y * scale + offset;
+   const float x0 = (float)rect->offset.x * scale + offset;
 
    const float vertices[PVR_CLEAR_VERTEX_COUNT][PVR_CLEAR_VERTEX_COORDINATES] = {
       [0] = { [0] = x0, [1] = y0, [2] = depth },
@@ -501,8 +537,28 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
                                   &state->usc_multi_layer_vertex_shader_bo);
       if (result != VK_SUCCESS)
          goto err_free_static_clear_state;
-   } else {
-      state->usc_multi_layer_vertex_shader_bo = NULL;
+
+      result = pvr_clear_vertices_upload(device,
+                                         &vf_rect,
+                                         0.0f,
+                                         true,
+                                         &state->multi_layer_vertices_bo);
+      if (result != VK_SUCCESS)
+         goto err_free_usc_multi_layer_shader;
+
+      pvr_pds_clear_rta_vertex_shader_program_init_base(
+         &pds_program,
+         state->usc_multi_layer_vertex_shader_bo);
+
+      result = pvr_pds_clear_vertex_shader_program_create_and_upload(
+         &pds_program,
+         device,
+         state->multi_layer_vertices_bo,
+         &state->multi_layer_pds);
+      if (result != VK_SUCCESS)
+         goto err_free_multi_layer_vertices;
+
+      state->multi_layer_pds_temps = pds_program.temps_used;
    }
 
    precomp_data = (pco_precomp_data *)pco_usclib_common[VS_PASSTHROUGH_COMMON];
@@ -512,10 +568,14 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
                                cache_line_size,
                                &state->usc_vertex_shader_bo);
    if (result != VK_SUCCESS)
-      goto err_free_usc_multi_layer_shader;
+      goto err_free_multi_layer_pds_program;
 
    result =
-      pvr_clear_vertices_upload(device, &vf_rect, 0.0f, &state->vertices_bo);
+      pvr_clear_vertices_upload(device,
+                                &vf_rect,
+                                0.0f,
+                                false,
+                                &state->vertices_bo);
    if (result != VK_SUCCESS)
       goto err_free_usc_shader;
 
@@ -596,6 +656,12 @@ err_free_vertices_buffer:
 err_free_usc_shader:
    pvr_bo_suballoc_free(state->usc_vertex_shader_bo);
 
+err_free_multi_layer_pds_program:
+   pvr_bo_suballoc_free(state->multi_layer_pds.pvr_bo);
+
+err_free_multi_layer_vertices:
+   pvr_bo_suballoc_free(state->multi_layer_vertices_bo);
+
 err_free_usc_multi_layer_shader:
    pvr_bo_suballoc_free(state->usc_multi_layer_vertex_shader_bo);
 
@@ -620,6 +686,8 @@ void pvr_device_finish_graphics_static_clear_state(struct pvr_device *device)
    pvr_bo_suballoc_free(state->pds.pvr_bo);
    pvr_bo_suballoc_free(state->vertices_bo);
    pvr_bo_suballoc_free(state->usc_vertex_shader_bo);
+   pvr_bo_suballoc_free(state->multi_layer_pds.pvr_bo);
+   pvr_bo_suballoc_free(state->multi_layer_vertices_bo);
    pvr_bo_suballoc_free(state->usc_multi_layer_vertex_shader_bo);
 
    vk_free(&device->vk.alloc, state);

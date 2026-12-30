@@ -365,7 +365,7 @@ static void pvr_physical_device_get_supported_features(
       .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = false,
       .shaderOutputViewportIndex = false,
-      .shaderOutputLayer = false,
+      .shaderOutputLayer = PVR_HAS_FEATURE(dev_info, gs_rta_support),
       .subgroupBroadcastDynamicId = true,
 
       /* VK_EXT_depth_clamp_zero_one */
