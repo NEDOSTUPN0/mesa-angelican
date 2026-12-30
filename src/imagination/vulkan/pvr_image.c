@@ -88,10 +88,18 @@ static void pvr_image_plane_init_physical_extent(
       image->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
       image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
       /* clang-format on */
+      /* Blocks are twiddled, not texels: their number has to be the power of
+       * two. It matters for ASTC blocks like 10x8.
+       */
+      const unsigned block_width = vk_format_get_blockwidth(image->vk.format);
+      const unsigned block_height = vk_format_get_blockheight(image->vk.format);
+
       plane->physical_extent.width =
-         util_next_power_of_two(image->vk.extent.width);
+         block_width * util_next_power_of_two(DIV_ROUND_UP(
+                          image->vk.extent.width, block_width));
       plane->physical_extent.height =
-         util_next_power_of_two(image->vk.extent.height);
+         block_height * util_next_power_of_two(DIV_ROUND_UP(
+                           image->vk.extent.height, block_height));
       plane->physical_extent.depth =
          util_next_power_of_two(image->vk.extent.depth);
    } else {
