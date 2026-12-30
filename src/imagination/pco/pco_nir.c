@@ -298,15 +298,19 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
    data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
    data->fs.uses.fbfetch |= data->fs.sop_blend != PCO_SOP_BLEND_NONE;
 
-   /* The blend lowering drops the writes to fully masked attachments, so nothing
-    * else tells that the colour below has to survive.
+   /* The blend lowering drops the writes to fully masked attachments, and shaders
+    * do not have to write all of them, so nothing else tells that the colour
+    * below has to survive.
     */
    bool writes_color = false;
    for (unsigned u = 0; u < ARRAY_SIZE(data->fs.blend_opts.rt); ++u) {
       if (data->fs.output_formats[FRAG_RESULT_DATA0 + u] == PIPE_FORMAT_NONE)
          continue;
 
-      if (data->fs.blend_opts.rt[u].colormask)
+      if (data->fs.blend_opts.rt[u].colormask &&
+          (nir->info.outputs_written &
+           (BITFIELD64_BIT(FRAG_RESULT_DATA0 + u) |
+            BITFIELD64_BIT(FRAG_RESULT_COLOR))))
          writes_color = true;
       else
          data->fs.uses.masked_rt = true;

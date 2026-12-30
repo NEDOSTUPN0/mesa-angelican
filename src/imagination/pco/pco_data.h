@@ -129,7 +129,7 @@ typedef struct _pco_fs_data {
       bool sample_locations;
       bool alpha_to_coverage;
       bool olchk_skip;
-      bool masked_rt; /** Some attachment keeps its colour (write mask 0). */
+      bool masked_rt; /** Some attachment keeps its colour. */
       bool no_effect; /** No colour, depth, coverage or memory writes. */
    } uses;
 
