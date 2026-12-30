@@ -321,9 +321,16 @@ static bool dual_candidate(const pco_instr *instr)
    return true;
 }
 
-/* Upper sources: S3 takes any bank, S4/S5 at most 2 bank bits, 8 index bits. */
+/* Upper sources: S3 takes any bank, S4/S5 at most 2 bank bits, 8 index bits.
+ * Some register classes can only be read through certain sources: legalization
+ * checked that for S0-S2, but not for the sources used in phase 1.
+ */
 static bool dual_upper_srcs_ok(const pco_instr *instr)
 {
+   for (unsigned s = 0; s < instr->num_srcs; ++s)
+      if (!ref_src_map_valid(instr->src[s], PCO_IO_S3 + s, NULL))
+         return false;
+
    for (unsigned s = 1; s < instr->num_srcs; ++s) {
       if (pco_map_reg_bank_bits(instr->src[s]) > 2 ||
           pco_map_reg_index_bits(instr->src[s]) > 8)
