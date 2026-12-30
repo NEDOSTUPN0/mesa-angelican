@@ -2880,17 +2880,19 @@ static void pvr_early_init_shader_data(pco_data *data,
 
    data->common.robust_buffer_access =
       device->vk.enabled_features.robustBufferAccess;
+   data->common.robust_image_access =
+      device->vk.enabled_features.robustImageAccess;
 
    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
 
    data->common.image_2d_view_of_3d =
       device->vk.enabled_features.image2DViewOf3D;
 
-   data->common.image_sliced_view_of_3d =
-      device->vk.enabled_features.imageSlicedViewOf3D;
    data->common.sampler_2d_view_of_3d =
       device->vk.enabled_features.sampler2DViewOf3D;
 
+   data->common.image_sliced_view_of_3d =
+      device->vk.enabled_features.imageSlicedViewOf3D;
 
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX:

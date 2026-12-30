@@ -538,6 +538,9 @@ static VkResult pvr_device_init_null_tex_state(struct pvr_device *device)
       device->null_tex_bo = NULL;
    }
 
+   /* Queries have to tell it from a real image. */
+   device->null_image_state.meta[PCO_IMAGE_META_PCK_INFO] = 0;
+
    return result;
 }
 

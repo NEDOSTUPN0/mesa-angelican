@@ -162,7 +162,8 @@ write_input_attachment(const struct pvr_descriptor_set *set,
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    struct pvr_image_descriptor image_desc =
-      image_view->image_state[PVR_TEXTURE_STATE_ATTACHMENT];
+      image_view ? image_view->image_state[PVR_TEXTURE_STATE_ATTACHMENT]
+                 : set->layout->null_image;
 
    memcpy(desc_mapping, &image_desc, sizeof(image_desc));
 }
@@ -238,7 +239,13 @@ write_buffer_view(const struct pvr_descriptor_set *set,
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    if (_buffer_view == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+      /* Fetches aren't guarded, see write_image_sampler(). */
+      if (is_texel_buffer)
+         memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+      else
+         memcpy(desc_mapping,
+                &set->layout->null_image,
+                sizeof(set->layout->null_image));
       return;
    }
 

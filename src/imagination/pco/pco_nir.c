@@ -1114,9 +1114,18 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
-      return true;
+      return common->robust_buffer_access;
+
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return common->robust_image_access;
 
    case nir_intrinsic_load_ubo: {
+      if (!common->robust_buffer_access)
+         return false;
+
       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
       nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
       assert(load_vk_desc->intrinsic == nir_intrinsic_load_vulkan_descriptor);
@@ -1355,7 +1364,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_constant_folding);
    pco_nir_promote_ubos(nir, data);
 
-   if (data->common.robust_buffer_access) {
+   if (data->common.robust_buffer_access || data->common.robust_image_access) {
       NIR_PASS(_,
                nir,
                nir_lower_robust_access,
@@ -1374,6 +1383,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       data->cs.global_shmem = true;
    }
 
+   if (data->common.robust_image_access)
+      NIR_PASS(_, nir, pco_nir_lower_robust_fetch);
+
    if (data->common.null_descriptor) {
       NIR_PASS(_,
                nir,
@@ -1384,6 +1396,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
    NIR_PASS(_, nir, pco_nir_lower_io, data);
+   data->common.io_lowered = true;
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
 
@@ -1396,7 +1409,6 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                nir_lower_io_use_interpolated_input_intrinsics);
 
    nir_variable_mode vec_modes = nir->info.stage == MESA_SHADER_FRAGMENT
-   data->common.io_lowered = true;
                                     ? nir_var_shader_out
                                     : nir_var_shader_in;
    NIR_PASS(_, nir, nir_lower_io_to_scalar, vec_modes, NULL, NULL);

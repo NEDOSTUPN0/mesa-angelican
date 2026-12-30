@@ -257,10 +257,14 @@ static bool lower_is_null_descriptor(nir_builder *b, nir_intrinsic_instr *intr)
    unsigned binding = var->data.binding;
    nir_def *elem = array_elem_from_deref(b, deref);
 
-   uint32_t desc_set_binding = pco_pack_desc(desc_set, binding);
-   nir_def *index = nir_vec2(b, nir_imm_int(b, desc_set_binding), elem);
+   nir_def *tex_meta = nir_load_tex_meta_pco(b,
+                                             PCO_IMAGE_META_COUNT,
+                                             elem,
+                                             .desc_set = desc_set,
+                                             .binding = binding);
 
-   nir_src_rewrite(deref_src, index);
+   nir_def *pck_info = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
+   nir_def_replace(&intr->def, nir_ieq_imm(b, pck_info, 0));
    return true;
 }
 

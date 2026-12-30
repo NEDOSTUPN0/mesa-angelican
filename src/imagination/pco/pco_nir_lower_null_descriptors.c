@@ -90,6 +90,7 @@ static nir_def *get_is_null(nir_builder *b,
       case nir_texop_txs:
       case nir_texop_query_levels:
       case nir_texop_texture_samples:
+      case nir_texop_lod:
          break;
 
       default:

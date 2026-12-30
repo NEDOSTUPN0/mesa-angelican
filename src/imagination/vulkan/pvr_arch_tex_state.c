@@ -95,7 +95,7 @@ static uint32_t setup_pck_info(VkFormat vk_format)
    if (pck_format == ~0)
       pck_format = PVR_PCK_FORMAT_INVALID;
 
-   uint32_t pck_info = pck_format;
+   uint32_t pck_info = pck_format | PVR_PCK_INFO_VALID_BIT;
    if (split)
       pck_info |= PVR_PCK_INFO_SPLIT_BIT;
 

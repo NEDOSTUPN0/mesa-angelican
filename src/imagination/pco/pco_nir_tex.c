@@ -879,6 +879,54 @@ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx)
                               &state);
 }
 
+static bool lower_robust_fetch(nir_builder *b,
+                               nir_tex_instr *tex,
+                               UNUSED void *cb_data)
+{
+   if ((tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms) ||
+       !tex->is_array) {
+      return false;
+   }
+
+   int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   nir_def *coord = tex->src[coord_idx].src.ssa;
+   const unsigned layer_comp = tex->coord_components - 1;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *size = nir_get_texture_size(b, tex);
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *layer = nir_channel(b, coord, layer_comp);
+   nir_def *in_bounds = nir_ult(b, layer, nir_channel(b, size, layer_comp));
+
+   nir_def *x = nir_channel(b, coord, 0);
+   x = nir_bcsel(b, in_bounds, x, nir_imm_int(b, -1));
+   layer = nir_bcsel(b, in_bounds, layer, nir_imm_int(b, 0));
+
+   coord = nir_vector_insert_imm(b, coord, x, 0);
+   coord = nir_vector_insert_imm(b, coord, layer, layer_comp);
+   nir_src_rewrite(&tex->src[coord_idx].src, coord);
+
+   return true;
+}
+
+/**
+ * \brief Makes fetches from layers which don't exist return zeros.
+ *
+ * The hardware takes care of the other coordinates, so move the ones with an
+ * invalid layer out of the image.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_lower_robust_fetch(nir_shader *shader)
+{
+   return nir_shader_tex_pass(shader,
+                              lower_robust_fetch,
+                              nir_metadata_control_flow,
+                              NULL);
+}
+
 static enum util_format_type nir_type_to_util_type(nir_alu_type nir_type)
 {
    switch (nir_alu_type_get_base_type(nir_type)) {

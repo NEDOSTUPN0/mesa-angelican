@@ -256,10 +256,11 @@ typedef struct _pco_common_data {
 
    bool io_lowered; /** Register offsets are in dwords. */
    bool robust_buffer_access;
+   bool robust_image_access;
    bool null_descriptor;
    bool image_2d_view_of_3d;
-   bool image_sliced_view_of_3d;
    bool sampler_2d_view_of_3d;
+   bool image_sliced_view_of_3d;
    bool multiview;
    /** UBOs whose contents were promoted to shared registers. */
    struct {
