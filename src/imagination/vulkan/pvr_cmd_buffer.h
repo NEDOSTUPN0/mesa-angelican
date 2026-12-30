@@ -304,6 +304,9 @@ struct pvr_sub_cmd {
       bool is_resume : 1;
    };
 
+   /* struct pvr_query_op */
+   struct util_dynarray query_ops;
+
    union {
       struct pvr_sub_cmd_gfx gfx;
       struct pvr_sub_cmd_compute compute;

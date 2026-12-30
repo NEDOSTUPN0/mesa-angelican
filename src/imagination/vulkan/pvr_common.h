@@ -94,6 +94,8 @@ enum pvr_event_type {
    PVR_EVENT_TYPE_RESET,
    PVR_EVENT_TYPE_WAIT,
    PVR_EVENT_TYPE_BARRIER,
+   /* Only carries CPU query operations, see pvr_sub_cmd.query_ops. */
+   PVR_EVENT_TYPE_NONE,
 };
 
 enum pvr_depth_stencil_usage {

@@ -49,6 +49,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
+#include "pvr_query.h"
 
 #include "util/macros.h"
 #include "util/u_atomic.h"
@@ -752,6 +753,8 @@ static VkResult pvr_process_event_cmd(struct pvr_device *device,
       return pvr_process_event_cmd_wait(device, queue, &sub_cmd->wait);
    case PVR_EVENT_TYPE_BARRIER:
       return pvr_process_event_cmd_barrier(device, queue, &sub_cmd->barrier);
+   case PVR_EVENT_TYPE_NONE:
+      return VK_SUCCESS;
    default:
       UNREACHABLE("Invalid event sub-command type.");
    };
@@ -776,6 +779,10 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                              sub_cmd,
                              &cmd_buffer->sub_cmds,
                              link) {
+      result = pvr_queue_process_query_ops(queue, &sub_cmd->query_ops, true);
+      if (result != VK_SUCCESS)
+         return result;
+
       switch (sub_cmd->type) {
       case PVR_SUB_CMD_TYPE_GRAPHICS: {
          /* If the fragment job utilizes queries, for data integrity
@@ -889,6 +896,10 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
 
+      if (result != VK_SUCCESS)
+         return result;
+
+      result = pvr_queue_process_query_ops(queue, &sub_cmd->query_ops, false);
       if (result != VK_SUCCESS)
          return result;
 

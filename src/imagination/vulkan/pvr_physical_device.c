@@ -131,6 +131,7 @@ static void pvr_physical_device_get_supported_extensions(
 #endif
       .KHR_bind_memory2 = true,
       .KHR_buffer_device_address = true,
+      .KHR_calibrated_timestamps = true,
       .KHR_copy_commands2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
@@ -198,6 +199,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
       .EXT_border_color_swizzle = true,
+      .EXT_calibrated_timestamps = true,
       /* Off: dynamic color write enable makes every FS read back the tile
        * (fbfetch + overlap check, no HSR); zink works without it. */
       .EXT_color_write_enable = false,
@@ -813,8 +815,8 @@ static bool pvr_physical_device_get_properties(
       .sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT, /* Requires shaderStorageImageMultisample */
       .maxSampleMaskWords = 1U,
-      .timestampComputeAndGraphics = false,
-      .timestampPeriod = 0.0f,
+      .timestampComputeAndGraphics = true,
+      .timestampPeriod = 1.0f,
 
       .maxClipDistances = PVR_MAX_USER_PLANES,
       .maxCullDistances = PVR_MAX_USER_PLANES,
@@ -1370,7 +1372,7 @@ const static VkQueueFamilyProperties pvr_queue_family_properties = {
    .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT |
                  VK_QUEUE_TRANSFER_BIT,
    .queueCount = PVR_MAX_QUEUES,
-   .timestampValidBits = 0,
+   .timestampValidBits = 64,
    .minImageTransferGranularity = { 1, 1, 1 },
 };
 

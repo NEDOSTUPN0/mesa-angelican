@@ -500,8 +500,11 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
       /* Assert if no memory is bound to destination buffer. */
       assert(buffer->dev_addr.addr);
 
-      const uint32_t report_count = pool->query_report_count;
-      const uint32_t result_stride = pool->result_elem_stride;
+      const struct pvr_suballoc_bo *const timestamp_bo =
+         query_info->copy_query_results.timestamp_bo;
+      VkQueryResultFlags flags = query_info->copy_query_results.flags;
+      uint32_t report_count = pool->query_report_count;
+      uint32_t result_stride = pool->result_elem_stride;
 
       uint64_t result_offset =
          (uint64_t)query_info->copy_query_results.first_query * result_stride;
@@ -520,6 +523,23 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
          PVR_DEV_ADDR_OFFSET(pool->result_buffer->dev_addr, result_offset);
       uint64_t result_addr = dev_addr.addr;
 
+      if (timestamp_bo) {
+         /* The snapshot already has the layout of the destination, so copy it
+          * as a series of 32-bit values.
+          */
+         const uint32_t elem_dwords = flags & VK_QUERY_RESULT_64_BIT ? 2 : 1;
+         const uint32_t elem_count =
+            flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? 2 : 1;
+
+         result_addr = timestamp_bo->dev_addr.addr;
+         result_stride = PVR_TIMESTAMP_COPY_DWORDS * sizeof(uint32_t);
+         avail_addr = result_addr + (uint64_t)num_query_indices * result_stride;
+         report_count = elem_dwords * elem_count;
+         flags = flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT
+                    ? VK_QUERY_RESULT_PARTIAL_BIT
+                    : 0;
+      }
+
       const_buffer[PVR_QUERY_COPY_DATA_INDEX_COUNT] = num_query_indices;
 
       const_buffer[PVR_QUERY_COPY_DATA_DEST_BO_LO] = dest_addr & 0xffffffff;
@@ -535,8 +555,7 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
       const_buffer[PVR_QUERY_COPY_DATA_DEST_STRIDE] =
          query_info->copy_query_results.stride;
 
-      const_buffer[PVR_QUERY_COPY_DATA_FLAGS] =
-         query_info->copy_query_results.flags;
+      const_buffer[PVR_QUERY_COPY_DATA_FLAGS] = flags;
 
       const_buffer[PVR_QUERY_COPY_DATA_RESULT_STRIDE] = result_stride;
       const_buffer[PVR_QUERY_COPY_DATA_REPORT_COUNT] = report_count;

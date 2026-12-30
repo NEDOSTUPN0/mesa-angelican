@@ -7,10 +7,129 @@
 #include "pvr_cmd_buffer.h"
 #include "pvr_entrypoints.h"
 #include "pvr_hw_pass.h"
+#include "pvr_device.h"
 #include "pvr_macros.h"
 #include "pvr_pass.h"
 #include "pvr_query.h"
 #include "pvr_xfb.h"
+
+static inline const uint32_t
+pvr_cmd_buffer_state_get_view_count(const struct pvr_cmd_buffer_state *state)
+{
+   const struct pvr_render_pass_info *render_pass_info =
+      &state->render_pass_info;
+   const struct pvr_sub_cmd_gfx *gfx_sub_cmd = &state->current_sub_cmd->gfx;
+   const uint32_t hw_render_idx = gfx_sub_cmd->hw_render_idx;
+   const struct pvr_renderpass_hwsetup_render *hw_render =
+      pvr_arch_pass_info_get_hw_render(render_pass_info, hw_render_idx);
+   const uint32_t view_count = util_bitcount(hw_render->view_mask);
+
+   assert(state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+   /* hw_render view masks have 1 bit set at least. */
+   assert(view_count);
+
+   return view_count;
+}
+
+/* Queues an operation for the CPU to do at submission. Operations inside a
+ * render pass are attached to the current render, others get a sub-command of
+ * their own.
+ */
+static VkResult pvr_cmd_add_query_op(struct pvr_cmd_buffer *cmd_buffer,
+                                     struct pvr_query_op op,
+                                     bool in_render_pass)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkResult result;
+
+   if (in_render_pass) {
+      result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer,
+                                                 PVR_SUB_CMD_TYPE_GRAPHICS);
+      if (result != VK_SUCCESS)
+         return result;
+
+      op.before_job = state->current_sub_cmd->gfx.empty_cmd;
+      util_dynarray_append(&state->current_sub_cmd->query_ops, op);
+
+      return VK_SUCCESS;
+   }
+
+   result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_EVENT);
+   if (result != VK_SUCCESS)
+      return result;
+
+   state->current_sub_cmd->event = (struct pvr_sub_cmd_event){
+      .type = PVR_EVENT_TYPE_NONE,
+   };
+   util_dynarray_append(&state->current_sub_cmd->query_ops, op);
+
+   return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+}
+
+void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
+                                      VkPipelineStageFlags2 stage,
+                                      VkQueryPool queryPool,
+                                      uint32_t query)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const bool in_render_pass =
+      state->current_sub_cmd &&
+      state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+      !state->current_sub_cmd->gfx.geom_only;
+   uint32_t view_count = 1;
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (in_render_pass)
+      view_count = pvr_cmd_buffer_state_get_view_count(state);
+
+   pvr_cmd_add_query_op(cmd_buffer,
+                        (struct pvr_query_op){
+                           .type = PVR_QUERY_OP_TIMESTAMP_WRITE,
+                           .pool = pool,
+                           .first_query = query,
+                           .query_count = view_count,
+                        },
+                        in_render_pass);
+}
+
+static void pvr_cmd_copy_timestamps(struct pvr_cmd_buffer *cmd_buffer,
+                                    struct pvr_query_info *query_info)
+{
+   VK_FROM_HANDLE(pvr_query_pool,
+                  pool,
+                  query_info->copy_query_results.query_pool);
+   const uint32_t query_count = query_info->copy_query_results.query_count;
+   VkResult result;
+
+   result = pvr_arch_cmd_buffer_alloc_mem(
+      cmd_buffer,
+      cmd_buffer->device->heaps.general_heap,
+      (uint64_t)query_count * (PVR_TIMESTAMP_COPY_DWORDS + 1) *
+         sizeof(uint32_t),
+      &query_info->copy_query_results.timestamp_bo);
+   if (result != VK_SUCCESS)
+      return;
+
+   pvr_cmd_add_query_op(
+      cmd_buffer,
+      (struct pvr_query_op){
+         .type = PVR_QUERY_OP_TIMESTAMP_COPY,
+         .pool = pool,
+         .first_query = query_info->copy_query_results.first_query,
+         .query_count = query_count,
+         .flags = query_info->copy_query_results.flags,
+         .copy_bo = query_info->copy_query_results.timestamp_bo,
+      },
+      false);
+}
 
 void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
                                      VkQueryPool queryPool,
@@ -18,6 +137,7 @@ void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
                                      uint32_t queryCount)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
    struct pvr_query_info query_info;
    VkResult result;
 
@@ -25,6 +145,18 @@ void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
 
    if (queryCount == 0)
       return;
+
+   if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+      pvr_cmd_add_query_op(cmd_buffer,
+                           (struct pvr_query_op){
+                              .type = PVR_QUERY_OP_TIMESTAMP_RESET,
+                              .pool = pool,
+                              .first_query = firstQuery,
+                              .query_count = queryCount,
+                           },
+                           false);
+      return;
+   }
 
    query_info.type = PVR_QUERY_TYPE_RESET_QUERY_POOL;
 
@@ -80,6 +212,7 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
                                            VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
    struct pvr_query_info query_info;
    VkResult result;
 
@@ -97,6 +230,13 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
    query_info.copy_query_results.dst_offset = dstOffset;
    query_info.copy_query_results.stride = stride;
    query_info.copy_query_results.flags = flags;
+   query_info.copy_query_results.timestamp_bo = NULL;
+
+   if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+      pvr_cmd_copy_timestamps(cmd_buffer, &query_info);
+      if (!query_info.copy_query_results.timestamp_bo)
+         return;
+   }
 
    result =
       pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_EVENT);
@@ -142,24 +282,6 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
          .wait_at_stage_mask = PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS | PVR_PIPELINE_STAGE_TRANSFER_BIT,
       },
    };
-}
-
-static inline const uint32_t
-pvr_cmd_buffer_state_get_view_count(const struct pvr_cmd_buffer_state *state)
-{
-   const struct pvr_render_pass_info *render_pass_info =
-      &state->render_pass_info;
-   const struct pvr_sub_cmd_gfx *gfx_sub_cmd = &state->current_sub_cmd->gfx;
-   const uint32_t hw_render_idx = gfx_sub_cmd->hw_render_idx;
-   const struct pvr_renderpass_hwsetup_render *hw_render =
-      pvr_arch_pass_info_get_hw_render(render_pass_info, hw_render_idx);
-   const uint32_t view_count = util_bitcount(hw_render->view_mask);
-
-   assert(state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
-   /* hw_render view masks have 1 bit set at least. */
-   assert(view_count);
-
-   return view_count;
 }
 
 static void pvr_occlusion_query_begin(struct pvr_cmd_buffer *cmd_buffer,

@@ -33,6 +33,7 @@
 #include "pvr_rt_dataset.h"
 #include "pvr_tex_state.h"
 #include "pvr_utrace.h"
+#include "util/os_time.h"
 #include "util/os_misc.h"
 
 #define PVR_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
@@ -821,6 +822,15 @@ static void pvr_device_dummy_rt_finish(struct pvr_device *device)
    pvr_render_target_dataset_destroy(device->dummy_rt.rt_dataset);
 }
 
+/* Timestamp queries are fence completion times, see pvr_timestamp. */
+static VkResult pvr_device_get_timestamp(UNUSED struct vk_device *device,
+                                         uint64_t *timestamp)
+{
+   *timestamp = os_time_get_nano();
+
+   return VK_SUCCESS;
+}
+
 VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                      const VkDeviceCreateInfo *pCreateInfo,
                                      const VkAllocationCallbacks *pAllocator,
@@ -876,6 +886,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->ws = ws;
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
+   device->vk.get_timestamp = pvr_device_get_timestamp;
+   device->vk.calibrate_time_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
 
    if (ws->features.supports_threaded_submit) {
       /* Queue submission can be blocked if the kernel CCBs become full,

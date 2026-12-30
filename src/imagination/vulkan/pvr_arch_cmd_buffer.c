@@ -180,6 +180,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       }
    }
 
+   util_dynarray_fini(&sub_cmd->query_ops);
    list_del(&sub_cmd->link);
    vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd);
 }
@@ -2986,6 +2987,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
    sub_cmd->type = type;
    sub_cmd->owned = true;
+   sub_cmd->query_ops = UTIL_DYNARRAY_INIT;
 
    switch (type) {
    case PVR_SUB_CMD_TYPE_GRAPHICS:
@@ -9995,6 +9997,10 @@ static VkResult pvr_execute_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
    primary_sub_cmd->is_suspend = sec_sub_cmd->is_suspend;
    primary_sub_cmd->is_resume = sec_sub_cmd->is_resume;
 
+   primary_sub_cmd->query_ops = UTIL_DYNARRAY_INIT;
+   util_dynarray_append_dynarray(&primary_sub_cmd->query_ops,
+                                 &sec_sub_cmd->query_ops);
+
    list_addtail(&primary_sub_cmd->link, &cmd_buffer->sub_cmds);
 
    switch (sec_sub_cmd->type) {
@@ -10041,6 +10047,19 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
    first_sec_cmd =
       list_first_entry(&sec_cmd_buffer->sub_cmds, struct pvr_sub_cmd, link);
+
+   /* These end up at the end of the render, the primary may have drawn. */
+   list_for_each_entry (struct pvr_sub_cmd,
+                        sec_sub_cmd,
+                        &sec_cmd_buffer->sub_cmds,
+                        link) {
+      util_dynarray_foreach (&sec_sub_cmd->query_ops, struct pvr_query_op, op) {
+         struct pvr_query_op primary_op = *op;
+
+         primary_op.before_job = false;
+         util_dynarray_append(&primary_sub_cmd->query_ops, primary_op);
+      }
+   }
 
    /* Kick a render if we have a new base address. */
    if (primary_sub_cmd->gfx.query_pool && first_sec_cmd->gfx.query_pool &&
@@ -10839,14 +10858,6 @@ void PVR_PER_ARCH(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
    };
 
    pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
-}
-
-void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
-                                      VkPipelineStageFlags2 stage,
-                                      VkQueryPool queryPool,
-                                      uint32_t query)
-{
-   UNREACHABLE("Timestamp queries are not supported.");
 }
 
 VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
