@@ -1,81 +1,81 @@
-# PowerVR Vulkan for Rogue GPUs on DDK 1.11
+# Mesa for the PowerVR GE8320 (Xiaomi Redmi 9C NFC, `angelican`)
 
-A port of Mesa's Imagination PowerVR Vulkan driver to Rogue GPUs running Imagination's DDK 1.11
-kernel driver on stock Android, based on Mesa 27.0.0-devel. Upstream Mesa only talks to the DDK
-1.17 kernel interface; this tree adds the 1.11 bridge calls, firmware command layouts and job
-setup, so it runs on the kernel driver the phone already has (`/dev/dri/renderD128`) and needs
-no root and no custom kernel.
+A Mesa 27.0.0-devel tree that drives the PowerVR Rogue GE8320 (BVNC 22.87.104.18, MediaTek
+Helio G35) on Linux: Vulkan 1.3 through Mesa's `imagination` driver, and OpenGL ES 3.1 through
+Zink on top of it.
 
-Tested on the PowerVR GE8320 (Redmi 9C, MediaTek Helio G35), BVNC 22.87.104.18, kernel driver
-1.11.5425693.
+> [!WARNING]
+> **This project is heavily vibe-coded.** The changes for this phone are mostly written by an AI
+> (Claude) and tested on exactly one device. The driver is not conformant. No warranty.
+>
+> Do not send anything from here to Mesa. Upstream does not accept AI written changes to
+> `src/imagination`; this is a separate fork and stays one. Please do not report its bugs there either.
+
+## Related repositories
+
+| Repository | What it is |
+|---|---|
+| [angelican-mainline](https://github.com/NEDOSTUPN0/angelican-mainline) | **start here**: status of the port, boot image tooling, installation |
+| [linux-mt6765-angelican](https://github.com/NEDOSTUPN0/linux-mt6765-angelican) | mainline based kernel for the phone |
+| mesa-angelican | this repository |
+
+## Kernel drivers
+
+One build contains both back ends and picks the one that fits the kernel:
+
+- **`drm/imagination`**, the open driver, as used by linux-mt6765-angelican. Needs the public firmware
+  `rogue_22.87.104.18_v1.fw`, see angelican-mainline.
+- **`pvrsrvkm`**, the vendor driver with the DDK 1.13 interface (1.13@5776728), as found in the phone's
+  4.19 kernels.
 
 ## What works
 
-- Vulkan 1.3: draws, compute, transfers, render passes and dynamic rendering.
-- Presentation through Android's gralloc (`VkNativeBufferANDROID`).
-- 32-bit (armeabi-v7a) and 64-bit (arm64-v8a) builds. Many phones with this GPU ship 32-bit
-  userspace only.
-- Minecraft Java through MojoLauncher's Vulkan renderer.
-
-Not done yet: geometry shaders and tessellation.
-
-## Requirements
-
-Tools:
-
-| Tool | Version | Notes |
-|---|---|---|
-| Linux or WSL | | the host tools need LLVM |
-| Android NDK | r29 tested | the API 29 armv7a and aarch64 compilers and `llvm-strip` |
-| Meson | 1.4.0 or newer | |
-| Ninja | any recent | |
-| Python | 3.10 or newer | with `mako`, `packaging` and `pyyaml` |
-| flex and bison | any recent | |
-| pkg-config | any recent | |
-| LLVM, clang, libclc, SPIR-V LLVM translator | one major version, 21 tested | for the host tools |
-
-On Ubuntu:
-
-```sh
-sudo apt install meson ninja-build pkg-config flex bison python3-mako python3-packaging \
-    python3-yaml llvm-21-dev libclang-21-dev clang-21 libclc-21-dev libllvmspirvlib-21-dev
-```
-
-Dependencies are fetched by Meson on the first configure, so that step needs network access:
-
-| Library | Version | Use |
-|---|---|---|
-| libdrm | 2.4.133 | linked statically |
-| zlib | 1.3.1 | linked statically |
-| Expat | 2.5.0 | required by the configure step, not linked into the driver |
-
-No Android platform libraries are needed: the build uses Mesa's Android stubs.
+Hyprland, Quickshell, GTK 4 and Firefox run accelerated. glmark2 in Wayland fullscreen (720x1600) scores 167 on the
+open kernel driver at 680 MHz. Slow: `terrain` and `refract` (10 to 14 fps). Not done: geometry shaders
+and tessellation.
 
 ## Building
 
+The driver's built-in shaders need helper tools from the same tree, so there are two stages. Stage 1 runs
+on the build machine and needs LLVM with clang, libclc and the SPIR-V LLVM translator (23 used here):
+
 ```sh
-./build.sh /path/to/android-ndk
+meson setup build-host -Dbuildtype=release -Dplatforms= -Dgallium-drivers= \
+    -Dvulkan-drivers=imagination -Dimagination-srv=true -Dglx=disabled -Degl=disabled \
+    -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=enabled \
+    -Dmesa-clc=enabled -Dprecomp-compiler=enabled -Dinstall-mesa-clc=true \
+    -Dinstall-precomp-compiler=true -Dvulkan-layers= -Dtools=
+ninja -C build-host
 ```
 
-The NDK path can also come from `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`. The script first builds
-four host tools into `build-host/` (`mesa_clc`, `vtn_bindgen2`, `pco_clc`, `pdsc_precomp`: the
-driver's built-in shaders and PDS programs are compiled with them, so they come from this tree).
-It then builds `libvulkan_powervr_mesa.so` for each architecture into `build-armv7/` and
-`build-arm64/` (set `ARCHES` to build only one), strips it, and writes one zip per architecture
-to `dist/`. Each zip holds `meta.json`, `libvulkan_powervr.so` and `NOTICE.txt`, the layout
-Android launchers with custom driver support import.
+Stage 2 is for the phone. `cross-aarch64.ini` is your own Meson cross file (here: clang for
+`aarch64-alpine-linux-musl` with a postmarketOS sysroot):
 
-## Disclaimer
+```sh
+H=$PWD/build-host/src
+export PATH=$H/compiler/clc:$H/compiler/spirv:$H/imagination/pco/uscgen:$H/imagination/pdsc:$PATH
+meson setup build-arm64 --cross-file cross-aarch64.ini -Dprefix=/usr -Dlibdir=lib \
+    -Dbuildtype=debugoptimized -Db_ndebug=true -Dplatforms=x11,wayland \
+    -Dgallium-drivers=zink,softpipe -Dvulkan-drivers=imagination -Dimagination-srv=true \
+    -Dmesa-clc=system -Dprecomp-compiler=system -Dllvm=disabled -Dglx=dri -Degl=enabled \
+    -Dgbm=enabled -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dglvnd=disabled -Dzstd=enabled
+ninja -C build-arm64
+```
 
-This project was developed with heavy use of AI tools. Every change is built and tested on the
-device above before it is published.
+If the first `ninja` run fails on a missing generated header, run it again. The driver only starts with
+`PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` in the environment.
+
+## Where the code comes from
+
+1. [Mesa](https://gitlab.freedesktop.org/mesa/mesa) at `26385aaa`, imported as one commit (tag
+   `upstream-26385aaa`); history and authorship are there
+2. [JimVulkan/img-pvr](https://github.com/JimVulkan/img-pvr): GE8320 support for the DDK 1.11 kernel
+   interface on Android. Its README is kept as [README.img-pvr.md](README.img-pvr.md), and `build.sh`
+   and `android/` belong to it
+3. the port to the DDK 1.13 interface and to Linux, plus compiler, Zink and Wayland EGL work for this phone
 
 ## License
 
-The changes are MIT licensed (`LICENSE`). Files from Mesa keep the license in their headers,
-mostly MIT; `THIRD_PARTY_NOTICES.md` lists the files under other licenses and `LICENSES/` has the
-full texts. The notices for everything compiled into the driver ship in the package as
-`NOTICE.txt`.
-
-This project is not affiliated with or endorsed by Imagination Technologies, MediaTek, Xiaomi or
-the Mesa project. PowerVR is a trademark of Imagination Technologies Limited.
+MIT for the changes (`LICENSE`). Files from Mesa keep the license in their headers, see
+`THIRD_PARTY_NOTICES.md` and `LICENSES/`. Not affiliated with or endorsed by Imagination Technologies,
+MediaTek, Xiaomi or the Mesa project. PowerVR is a trademark of Imagination Technologies Limited.
