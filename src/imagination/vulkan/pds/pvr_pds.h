@@ -878,6 +878,15 @@ void pvr_pds_generate_draw_elements_indirect(
    enum pvr_pds_generate_mode gen_mode,
    const struct pvr_device_info *dev_info);
 
+void pvr_pds_draw_indirect_add_count(
+   const struct pvr_pds_drawindirect_program *program,
+   uint64_t count_addr,
+   uint32_t draw_index,
+   struct pvr_psc_program_output *output,
+   uint32_t *restrict code,
+   uint32_t *restrict data,
+   const struct pvr_device_info *dev_info);
+
 uint64_t pvr_pds_encode_st_src0(uint64_t src,
                                 uint64_t count4,
                                 uint64_t dst_add,

@@ -9230,7 +9230,8 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
                                    struct pvr_buffer *buffer,
                                    VkDeviceSize offset,
                                    uint32_t count,
-                                   uint32_t stride)
+                                   uint32_t stride,
+                                   pvr_dev_addr_t count_addr)
 {
    struct pvr_pds_drawindirect_program pds_prog = { 0 };
    uint32_t word0;
@@ -9256,6 +9257,7 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
       const struct pvr_device_info *dev_info =
          &cmd_buffer->device->pdevice->dev_info;
       struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+      struct pvr_psc_program_output program;
       struct pvr_suballoc_bo *dummy_bo;
       struct pvr_suballoc_bo *pds_bo;
       uint32_t *dummy_stream;
@@ -9287,8 +9289,20 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
                                                dev_info);
       }
 
-      pds_size = PVR_DW_TO_BYTES(pds_prog.program.data_size_aligned +
-                                 pds_prog.program.code_size_aligned);
+      if (count_addr.addr) {
+         pvr_pds_draw_indirect_add_count(&pds_prog,
+                                         count_addr.addr,
+                                         i,
+                                         &program,
+                                         NULL,
+                                         NULL,
+                                         dev_info);
+      } else {
+         program = pds_prog.program;
+      }
+
+      pds_size = PVR_DW_TO_BYTES(program.data_size_aligned +
+                                 program.code_size_aligned);
 
       result = pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
                                              cmd_buffer->device->heaps.pds_heap,
@@ -9298,20 +9312,28 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
          return result;
 
       pds_base = pvr_bo_suballoc_get_map_addr(pds_bo);
-      memcpy(pds_base,
-             pds_prog.program.code,
-             PVR_DW_TO_BYTES(pds_prog.program.code_size_aligned));
+      if (count_addr.addr) {
+         pvr_pds_draw_indirect_add_count(&pds_prog,
+                                         count_addr.addr,
+                                         i,
+                                         &program,
+                                         pds_base,
+                                         pds_base + program.code_size_aligned,
+                                         dev_info);
+      } else {
+         memcpy(pds_base, program.code, PVR_DW_TO_BYTES(program.code_size));
+      }
 
       if (state->draw_state.draw_indexed) {
          pvr_pds_generate_draw_elements_indirect(
             &pds_prog,
-            pds_base + pds_prog.program.code_size_aligned,
+            pds_base + program.code_size_aligned,
             PDS_GENERATE_DATA_SEGMENT,
             dev_info);
       } else {
          pvr_pds_generate_draw_arrays_indirect(
             &pds_prog,
-            pds_base + pds_prog.program.code_size_aligned,
+            pds_base + program.code_size_aligned,
             PDS_GENERATE_DATA_SEGMENT,
             dev_info);
       }
@@ -9322,18 +9344,18 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
          state0.usc_target = ROGUE_VDMCTRL_USC_TARGET_ANY;
 
          state0.pds_temp_size =
-            DIV_ROUND_UP(PVR_DW_TO_BYTES(pds_prog.program.temp_size_aligned),
+            DIV_ROUND_UP(PVR_DW_TO_BYTES(program.temp_size_aligned),
                          ROGUE_VDMCTRL_PDS_STATE0_PDS_TEMP_SIZE_UNIT_SIZE);
 
          state0.pds_data_size =
-            DIV_ROUND_UP(PVR_DW_TO_BYTES(pds_prog.program.data_size_aligned),
+            DIV_ROUND_UP(PVR_DW_TO_BYTES(program.data_size_aligned),
                          ROGUE_VDMCTRL_PDS_STATE0_PDS_DATA_SIZE_UNIT_SIZE);
       }
 
       pvr_csb_emit (csb, VDMCTRL_PDS_STATE1, state1) {
          const uint32_t data_offset =
             pds_bo->dev_addr.addr +
-            PVR_DW_TO_BYTES(pds_prog.program.code_size_aligned) -
+            PVR_DW_TO_BYTES(program.code_size_aligned) -
             cmd_buffer->device->heaps.pds_heap->base_addr.addr;
 
          state1.pds_data_addr = PVR_DEV_ADDR(data_offset);
@@ -9419,7 +9441,8 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
                                     struct pvr_buffer *buffer,
                                     VkDeviceSize offset,
                                     uint32_t count,
-                                    uint32_t stride)
+                                    uint32_t stride,
+                                    pvr_dev_addr_t count_addr)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
 
@@ -9473,7 +9496,8 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
                                          buffer,
                                          offset,
                                          count,
-                                         stride);
+                                         stride,
+                                         count_addr);
       return;
    }
 
@@ -9548,7 +9572,8 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
                            NULL,
                            0U,
                            0U,
-                           0U);
+                           0U,
+                           PVR_DEV_ADDR_INVALID);
 
 end_cmd_draw:
    PVR_TRACE_END_DRAW(cmd_buffer);
@@ -9594,98 +9619,150 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
                            NULL,
                            0U,
                            0U,
-                           0U);
+                           0U,
+                           PVR_DEV_ADDR_INVALID);
 
 end_cmd_draw_indexed:
    PVR_TRACE_END_DRAW(cmd_buffer);
 }
 
-void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
-                                          VkBuffer _buffer,
-                                          VkDeviceSize offset,
-                                          uint32_t drawCount,
-                                          uint32_t stride)
+static void pvr_draw_indirect(struct pvr_cmd_buffer *cmd_buffer,
+                              struct pvr_buffer *buffer,
+                              VkDeviceSize offset,
+                              pvr_dev_addr_t count_addr,
+                              uint32_t max_draw_count,
+                              uint32_t stride,
+                              bool indexed)
 {
    const struct pvr_cmd_buffer_draw_state draw_state = {
       .draw_indirect = true,
-      .draw_indexed = true,
+      .draw_indexed = indexed,
    };
-
-   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
-   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   pvr_update_draw_state(state, &draw_state);
+
+   if (pvr_validate_draw_state(cmd_buffer) != VK_SUCCESS)
+      return;
+
+   /* Write the VDM control stream for the primitive. */
+   pvr_emit_vdm_index_list(cmd_buffer,
+                           &state->current_sub_cmd->gfx,
+                           dynamic_state->ia.primitive_topology,
+                           0U,
+                           0U,
+                           0U,
+                           0U,
+                           buffer,
+                           offset,
+                           max_draw_count,
+                           stride,
+                           count_addr);
+}
+
+void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
+                   VkBuffer _buffer,
+                   VkDeviceSize offset,
+                   uint32_t drawCount,
+                   uint32_t stride)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_buffer, buffer, _buffer);
-   VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
 
-   pvr_update_draw_state(state, &draw_state);
+   pvr_draw_indirect(cmd_buffer,
+                     buffer,
+                     offset,
+                     PVR_DEV_ADDR_INVALID,
+                     drawCount,
+                     stride,
+                     true);
 
-   result = pvr_validate_draw_state(cmd_buffer);
-   if (result != VK_SUCCESS)
-      goto end_cmd_draw_indexed_indirect;
-
-   /* Write the VDM control stream for the primitive. */
-   pvr_emit_vdm_index_list(cmd_buffer,
-                           &state->current_sub_cmd->gfx,
-                           dynamic_state->ia.primitive_topology,
-                           0U,
-                           0U,
-                           0U,
-                           0U,
-                           buffer,
-                           offset,
-                           drawCount,
-                           stride);
-
-end_cmd_draw_indexed_indirect:
    PVR_TRACE_END_DRAW(cmd_buffer);
 }
 
 void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
-                                   VkBuffer _buffer,
-                                   VkDeviceSize offset,
-                                   uint32_t drawCount,
-                                   uint32_t stride)
+                   VkBuffer _buffer,
+                   VkDeviceSize offset,
+                   uint32_t drawCount,
+                   uint32_t stride)
 {
-   const struct pvr_cmd_buffer_draw_state draw_state = {
-      .draw_indirect = true,
-   };
-
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
-   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VK_FROM_HANDLE(pvr_buffer, buffer, _buffer);
-   struct vk_dynamic_graphics_state *const dynamic_state =
-      &cmd_buffer->vk.dynamic_graphics_state;
-   VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
 
-   pvr_update_draw_state(state, &draw_state);
+   pvr_draw_indirect(cmd_buffer,
+                     buffer,
+                     offset,
+                     PVR_DEV_ADDR_INVALID,
+                     drawCount,
+                     stride,
+                     false);
 
-   result = pvr_validate_draw_state(cmd_buffer);
-   if (result != VK_SUCCESS)
-      goto end_cmd_draw_indirect;
+   PVR_TRACE_END_DRAW(cmd_buffer);
+}
 
-   /* Write the VDM control stream for the primitive. */
-   pvr_emit_vdm_index_list(cmd_buffer,
-                           &state->current_sub_cmd->gfx,
-                           dynamic_state->ia.primitive_topology,
-                           0U,
-                           0U,
-                           0U,
-                           0U,
-                           buffer,
-                           offset,
-                           drawCount,
-                           stride);
+void PVR_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer,
+                   VkBuffer _buffer,
+                   VkDeviceSize offset,
+                   VkBuffer _countBuffer,
+                   VkDeviceSize countBufferOffset,
+                   uint32_t maxDrawCount,
+                   uint32_t stride)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(pvr_buffer, count_buffer, _countBuffer);
 
-end_cmd_draw_indirect:
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
+
+   pvr_draw_indirect(cmd_buffer,
+                     buffer,
+                     offset,
+                     PVR_DEV_ADDR_OFFSET(count_buffer->dev_addr,
+                                         countBufferOffset),
+                     maxDrawCount,
+                     stride,
+                     true);
+
+   PVR_TRACE_END_DRAW(cmd_buffer);
+}
+
+void PVR_PER_ARCH(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer,
+                   VkBuffer _buffer,
+                   VkDeviceSize offset,
+                   VkBuffer _countBuffer,
+                   VkDeviceSize countBufferOffset,
+                   uint32_t maxDrawCount,
+                   uint32_t stride)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(pvr_buffer, count_buffer, _countBuffer);
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
+
+   pvr_draw_indirect(cmd_buffer,
+                     buffer,
+                     offset,
+                     PVR_DEV_ADDR_OFFSET(count_buffer->dev_addr,
+                                         countBufferOffset),
+                     maxDrawCount,
+                     stride,
+                     false);
+
    PVR_TRACE_END_DRAW(cmd_buffer);
 }
 
@@ -9896,7 +9973,8 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
                            &arg_buffer,
                            0U,
                            1U,
-                           0U);
+                           0U,
+                           PVR_DEV_ADDR_INVALID);
 }
 
 void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,

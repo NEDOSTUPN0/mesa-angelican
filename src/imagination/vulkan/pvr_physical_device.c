@@ -135,6 +135,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_copy_commands2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
+      .KHR_draw_indirect_count = true,
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
       .KHR_device_group = true,
@@ -328,7 +329,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.2 */
       .samplerMirrorClampToEdge = true,
-      .drawIndirectCount = false,
+      .drawIndirectCount = true,
       .storageBuffer8BitAccess = true,
       .uniformAndStorageBuffer8BitAccess = true,
       .storagePushConstant8 = true,
@@ -914,6 +915,7 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4U,
       .maxDescriptorSetInlineUniformBlocks = 4U,
       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4U,
+      .maxInlineUniformTotalSize = 1024U,
 
       /* VK_EXT_map_memory_placed */
       .minPlacedMemoryMapAlignment = pdevice->ws->page_size,

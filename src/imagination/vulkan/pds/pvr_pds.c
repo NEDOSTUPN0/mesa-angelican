@@ -23,9 +23,11 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <vulkan/vulkan_core.h>
 
 #include "pvr_device_info.h"
 #include "pvr_pds.h"
@@ -5375,5 +5377,101 @@ void pvr_pds_generate_draw_elements_indirect(
          }
          break;
       }
+   }
+}
+
+/* Makes a program for indirect draws skip the draw if its index isn't less than
+ * the value at count_addr.
+ *
+ * All of the programs load the arguments first and draw nothing if the number
+ * of instances is zero, so this is what gets changed right after the load:
+ *
+ *   LD      temp[args] <= arguments
+ *   LD      temp[count] <= count
+ *   WDF
+ *   BRA     if keep 1 ( setc = p0 )
+ *   LIMM    temp[value + 1] = 0
+ *   SFTLP32 temp[value] = temp[count + ((count_addr & 0xf) >> 2)]
+ *   CMP     P0 = (temp[value].64 < draw_index + 1)
+ *   LIMM    ? temp[args + instance count] = 0
+ *   ...
+ *
+ * Only output is written if code and data are NULL. It has the new sizes.
+ */
+void pvr_pds_draw_indirect_add_count(
+   const struct pvr_pds_drawindirect_program *program,
+   uint64_t count_addr,
+   uint32_t draw_index,
+   struct pvr_psc_program_output *output,
+   uint32_t *restrict code,
+   uint32_t *restrict data,
+   const struct pvr_device_info *dev_info)
+{
+   const struct pvr_psc_program_output *input = &program->program;
+   const uint32_t new_insts = 6U;
+   const uint32_t skipped_insts = 2U;
+   const uint32_t data_offset = input->data_size_aligned;
+   const uint32_t count_temp = input->temp_size_aligned;
+   const uint32_t value_temp = count_temp + 4U;
+   const uint32_t instance_count_temp =
+      ((program->arg_buffer >> 2) % 4) +
+      offsetof(VkDrawIndirectCommand, instanceCount) / sizeof(uint32_t);
+
+   STATIC_ASSERT(offsetof(VkDrawIndirectCommand, instanceCount) ==
+                 offsetof(VkDrawIndexedIndirectCommand, instanceCount));
+   assert(count_temp % 4U == 0U && value_temp + 1U < 32U);
+
+   *output = *input;
+   output->data_size = data_offset + 4U;
+   output->data_size_aligned = output->data_size;
+   output->code_size = input->code_size + new_insts;
+   output->code_size_aligned = ALIGN_POT(output->code_size, 4U);
+   output->temp_size = value_temp + 2U;
+   output->temp_size_aligned = ALIGN_POT(output->temp_size, 4U);
+
+   if (code) {
+      assert(input->code[1] == pvr_pds_inst_encode_wdf(0));
+
+      *code++ = input->code[0];
+      *code++ = pvr_pds_inst_encode_ld(0, data_offset / 2U);
+      *code++ = input->code[1];
+      *code++ = pvr_pds_inst_encode_bra(PVR_ROGUE_PDSINST_PREDICATE_KEEP,
+                                        0,
+                                        PVR_ROGUE_PDSINST_PREDICATE_P0,
+                                        1);
+      *code++ = pvr_pds_inst_encode_limm(0, value_temp + 1U, 0, 0);
+      *code++ = pvr_pds_inst_encode_sftlp32(1,
+                                            0,
+                                            PVR_ROGUE_PDSINST_LOP_NONE,
+                                            count_temp +
+                                               ((count_addr >> 2) % 4),
+                                            0,
+                                            0,
+                                            value_temp);
+      *code++ =
+         pvr_pds_inst_encode_cmp(0,
+                                 PVR_ROGUE_PDSINST_COP_LT,
+                                 PVR_ROGUE_PDSINST_REGS64TP_TEMP64_LOWER +
+                                    value_temp / 2U,
+                                 PVR_ROGUE_PDSINST_REGS64_CONST64_LOWER +
+                                    data_offset / 2U + 1U);
+      *code++ = pvr_pds_inst_encode_limm(1, instance_count_temp, 0, 0);
+
+      memcpy(code,
+             &input->code[skipped_insts],
+             (input->code_size - skipped_insts) * sizeof(uint32_t));
+   }
+
+   if (data) {
+      const uint64_t values[] = {
+         (count_addr & ~0xfULL) |
+            (2ULL << PVR_ROGUE_PDSINST_LD_LD_SRC0_COUNT8_SHIFT) |
+            ((uint64_t)(count_temp / 2U)
+             << PVR_ROGUE_PDSINST_LD_LD_SRC0_DEST_SHIFT) |
+            ENABLE_SLC_MCU_CACHE_CONTROLS(dev_info),
+         (uint64_t)draw_index + 1ULL,
+      };
+
+      memcpy(&data[data_offset], values, sizeof(values));
    }
 }
