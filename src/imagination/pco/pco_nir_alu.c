@@ -314,6 +314,90 @@ mem_access_size_align_cb(nir_intrinsic_op intrin,
    }
 }
 
+/* Switches between 2x32-bit and 64-bit addresses for global accesses. */
+static bool convert_global_access(nir_builder *b,
+                                  nir_intrinsic_instr *intr,
+                                  void *cb_data)
+{
+   const bool *to_64bit = cb_data;
+   nir_def *def = NULL;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global_2x32: {
+      if (!*to_64bit)
+         return false;
+
+      nir_def *addr = nir_pack_64_2x32(b, intr->src[0].ssa);
+      def = nir_load_global(b,
+                            intr->def.num_components,
+                            intr->def.bit_size,
+                            addr,
+                            .access = nir_intrinsic_access(intr),
+                            .align_mul = nir_intrinsic_align_mul(intr),
+                            .align_offset = nir_intrinsic_align_offset(intr));
+      break;
+   }
+
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant: {
+      if (*to_64bit)
+         return false;
+
+      nir_def *addr = nir_unpack_64_2x32(b, intr->src[0].ssa);
+      def = nir_load_global_2x32(b,
+                                 intr->def.num_components,
+                                 intr->def.bit_size,
+                                 addr,
+                                 .access = nir_intrinsic_access(intr),
+                                 .align_mul = nir_intrinsic_align_mul(intr),
+                                 .align_offset =
+                                    nir_intrinsic_align_offset(intr));
+      break;
+   }
+
+   case nir_intrinsic_store_global_2x32: {
+      if (!*to_64bit)
+         return false;
+
+      nir_def *addr = nir_pack_64_2x32(b, intr->src[1].ssa);
+      nir_store_global(b,
+                       intr->src[0].ssa,
+                       addr,
+                       .write_mask = nir_intrinsic_write_mask(intr),
+                       .access = nir_intrinsic_access(intr),
+                       .align_mul = nir_intrinsic_align_mul(intr),
+                       .align_offset = nir_intrinsic_align_offset(intr));
+      break;
+   }
+
+   case nir_intrinsic_store_global: {
+      if (*to_64bit)
+         return false;
+
+      nir_def *addr = nir_unpack_64_2x32(b, intr->src[1].ssa);
+      nir_store_global_2x32(b,
+                            intr->src[0].ssa,
+                            addr,
+                            .write_mask = nir_intrinsic_write_mask(intr),
+                            .access = nir_intrinsic_access(intr),
+                            .align_mul = nir_intrinsic_align_mul(intr),
+                            .align_offset = nir_intrinsic_align_offset(intr));
+      break;
+   }
+
+   default:
+      return false;
+   }
+
+   if (def)
+      nir_def_rewrite_uses(&intr->def, def);
+   nir_instr_remove(&intr->instr);
+
+   return true;
+}
+
 /**
  * \brief Splits memory accesses into sizes the hardware supports.
  *
@@ -322,12 +406,35 @@ mem_access_size_align_cb(nir_intrinsic_op intrin,
  */
 bool pco_nir_lower_mem_access(nir_shader *shader)
 {
-   return nir_lower_mem_access_bit_sizes(
-      shader,
-      &(nir_lower_mem_access_bit_sizes_options){
+   bool progress = false;
+   bool to_64bit = true;
+
+   /* The common pass only knows global accesses with a 64-bit address. */
+   NIR_PASS(progress,
+            shader,
+            nir_shader_intrinsics_pass,
+            convert_global_access,
+            nir_metadata_control_flow,
+            &to_64bit);
+
+   NIR_PASS(progress,
+            shader,
+            nir_lower_mem_access_bit_sizes,
+            &(nir_lower_mem_access_bit_sizes_options){
          .callback = mem_access_size_align_cb,
          .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_global |
-                  nir_var_mem_push_const | nir_var_mem_shared,
+                  nir_var_mem_push_const | nir_var_mem_shared |
+                  nir_var_function_temp,
          .may_lower_unaligned_stores_to_atomics = true,
       });
+
+   to_64bit = false;
+   NIR_PASS(progress,
+            shader,
+            nir_shader_intrinsics_pass,
+            convert_global_access,
+            nir_metadata_control_flow,
+            &to_64bit);
+
+   return progress;
 }
