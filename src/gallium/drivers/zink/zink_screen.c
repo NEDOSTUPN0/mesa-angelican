@@ -3287,6 +3287,12 @@ init_driver_workarounds(struct zink_screen *screen)
       break;
    }
 
+   /* The exact bounds checks cost shader instructions in all contexts. */
+   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA) {
+      screen->info.rb2_feats.robustBufferAccess2 = VK_FALSE;
+      screen->info.rb2_feats.robustImageAccess2 = VK_FALSE;
+   }
+
    /* When robust contexts are advertised but robustImageAccess2 is not available */
    screen->driver_compiler_workarounds.lower_robustImageAccess2 =
       !screen->info.rb2_feats.robustImageAccess2 &&

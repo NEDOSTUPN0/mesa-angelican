@@ -32,6 +32,5 @@ struct pvr_device;
 VkResult pvr_init_robustness_buffer(struct pvr_device *device);
 void pvr_robustness_buffer_finish(struct pvr_device *device);
 
-uint16_t pvr_get_robustness_buffer_format_offset(VkFormat format);
 
 #endif /* PVR_ROBUSTNESS_H */

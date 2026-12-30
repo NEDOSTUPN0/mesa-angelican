@@ -882,52 +882,109 @@ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx)
                               &state);
 }
 
+/** Queries the number of levels of the texture that an instruction uses. */
+static nir_def *build_query_levels(nir_builder *b, const nir_tex_instr *tex)
+{
+   int deref_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   assert(deref_idx >= 0);
+
+   nir_tex_instr *query = nir_tex_instr_create(b->shader, 1);
+   query->op = nir_texop_query_levels;
+   query->sampler_dim = tex->sampler_dim;
+   query->is_array = tex->is_array;
+   query->dest_type = nir_type_int32;
+   query->texture_index = tex->texture_index;
+   query->texture_non_uniform = tex->texture_non_uniform;
+   query->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+                                       tex->src[deref_idx].src.ssa);
+   nir_def_init(&query->instr, &query->def, 1, 32);
+   nir_builder_instr_insert(b, &query->instr);
+
+   return &query->def;
+}
+
 static bool lower_robust_fetch(nir_builder *b,
                                nir_tex_instr *tex,
-                               UNUSED void *cb_data)
+                               void *cb_data)
 {
-   if ((tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms) ||
-       !tex->is_array) {
+   const bool *check_lod = cb_data;
+
+   if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms)
       return false;
-   }
+
+   int lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   const bool has_lod = *check_lod && tex->op == nir_texop_txf &&
+                        tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
+                        lod_idx >= 0 &&
+                        !(nir_src_is_const(tex->src[lod_idx].src) &&
+                          !nir_src_as_uint(tex->src[lod_idx].src));
+
+   /* The elements are in rows, the last one isn't always complete. */
+   const bool is_buffer = *check_lod &&
+                          tex->sampler_dim == GLSL_SAMPLER_DIM_BUF;
+
+   if (!tex->is_array && !has_lod && !is_buffer)
+      return false;
 
    int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    nir_def *coord = tex->src[coord_idx].src.ssa;
    const unsigned layer_comp = tex->coord_components - 1;
 
    b->cursor = nir_before_instr(&tex->instr);
-   nir_def *size = nir_get_texture_size(b, tex);
+   nir_def *in_bounds = nir_imm_true(b);
 
-   b->cursor = nir_before_instr(&tex->instr);
-   nir_def *layer = nir_channel(b, coord, layer_comp);
-   nir_def *in_bounds = nir_ult(b, layer, nir_channel(b, size, layer_comp));
+   if (tex->is_array) {
+      nir_def *size = nir_get_texture_size(b, tex);
+
+      b->cursor = nir_before_instr(&tex->instr);
+      nir_def *layer = nir_channel(b, coord, layer_comp);
+      in_bounds = nir_ult(b, layer, nir_channel(b, size, layer_comp));
+
+      layer = nir_bcsel(b, in_bounds, layer, nir_imm_int(b, 0));
+      coord = nir_vector_insert_imm(b, coord, layer, layer_comp);
+   }
+
+   if (is_buffer) {
+      nir_def *size = nir_get_texture_size(b, tex);
+
+      b->cursor = nir_before_instr(&tex->instr);
+      in_bounds = nir_ult(b, nir_channel(b, coord, 0), size);
+   }
+
+   if (has_lod) {
+      nir_def *levels = build_query_levels(b, tex);
+      nir_def *lod = tex->src[lod_idx].src.ssa;
+      nir_def *lod_in_bounds = nir_ult(b, lod, levels);
+
+      nir_src_rewrite(&tex->src[lod_idx].src,
+                      nir_bcsel(b, lod_in_bounds, lod, nir_imm_int(b, 0)));
+      in_bounds = nir_iand(b, in_bounds, lod_in_bounds);
+   }
 
    nir_def *x = nir_channel(b, coord, 0);
    x = nir_bcsel(b, in_bounds, x, nir_imm_int(b, -1));
-   layer = nir_bcsel(b, in_bounds, layer, nir_imm_int(b, 0));
-
    coord = nir_vector_insert_imm(b, coord, x, 0);
-   coord = nir_vector_insert_imm(b, coord, layer, layer_comp);
    nir_src_rewrite(&tex->src[coord_idx].src, coord);
 
    return true;
 }
 
 /**
- * \brief Makes fetches from layers which don't exist return zeros.
+ * \brief Makes fetches from layers or levels which don't exist return zeros.
  *
  * The hardware takes care of the other coordinates, so move the ones with an
- * invalid layer out of the image.
+ * invalid layer or level out of the image.
  *
  * \param[in,out] shader NIR shader.
+ * \param[in] check_lod Whether to check the level.
  * \return True if the pass made progress.
  */
-bool pco_nir_lower_robust_fetch(nir_shader *shader)
+bool pco_nir_lower_robust_fetch(nir_shader *shader, bool check_lod)
 {
    return nir_shader_tex_pass(shader,
                               lower_robust_fetch,
                               nir_metadata_control_flow,
-                              NULL);
+                              &check_lod);
 }
 
 static enum util_format_type nir_type_to_util_type(nir_alu_type nir_type)

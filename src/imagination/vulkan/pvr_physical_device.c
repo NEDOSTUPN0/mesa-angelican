@@ -424,8 +424,8 @@ static void pvr_physical_device_get_supported_features(
       .shaderSubgroupUniformControlFlow = true,
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
-      .robustBufferAccess2 = false,
-      .robustImageAccess2 = false,
+      .robustBufferAccess2 = true,
+      .robustImageAccess2 = true,
       .nullDescriptor = true,
 
       /* Vulkan 1.2 / VK_KHR_uniform_buffer_standard_layout */

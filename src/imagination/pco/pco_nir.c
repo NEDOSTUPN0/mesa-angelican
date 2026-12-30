@@ -1132,6 +1132,10 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
       if (!common->robust_buffer_access)
          return false;
 
+      /* The offsets are constant and all of the data is in registers. */
+      if (pco_nir_ubo_is_promoted(common, intr))
+         return common->robust_buffer_access2;
+
       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
       nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
       assert(load_vk_desc->intrinsic == nir_intrinsic_load_vulkan_descriptor);
@@ -1150,6 +1154,179 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    }
 
    return false;
+}
+
+/**
+ * \brief Bounds checks for robustness2.
+ *
+ * Components of buffers are checked on their own, missing ones read zeros.
+ * Reads from images outside of their bounds are moved to a coordinate where
+ * the hardware returns the border colour, converted like any texel.
+ */
+static bool lower_robust2(nir_builder *b,
+                          nir_intrinsic_instr *intr,
+                          void *cb_data)
+{
+   const pco_common_data *common = cb_data;
+
+   if (!robustness_filter(intr, common))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ssbo: {
+      if (!common->robust_buffer_access2)
+         return false;
+
+      const unsigned comp_size = intr->def.bit_size / 8;
+      nir_def *index = intr->src[0].ssa;
+      nir_def *offset = intr->src[1].ssa;
+      nir_def *size = intr->intrinsic == nir_intrinsic_load_ubo
+                         ? nir_get_ubo_size(b, 32, index)
+                         : nir_get_ssbo_size(b, 32, index);
+      nir_def *in_bounds = nir_ult(b, offset, size);
+      nir_def *left =
+         nir_bcsel(b, in_bounds, nir_isub(b, size, offset), nir_imm_int(b, 0));
+
+      /* Promoted UBOs need constant offsets. */
+      if (intr->intrinsic != nir_intrinsic_load_ubo ||
+          !pco_nir_ubo_is_promoted(common, intr)) {
+         nir_src_rewrite(&intr->src[1],
+                         nir_bcsel(b, in_bounds, offset, nir_imm_int(b, 0)));
+      }
+
+      b->cursor = nir_after_instr(&intr->instr);
+
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      nir_def *zero = nir_imm_zero(b, 1, intr->def.bit_size);
+      for (unsigned c = 0; c < intr->def.num_components; ++c) {
+         comps[c] = nir_bcsel(b,
+                              nir_uge_imm(b, left, (c + 1) * comp_size),
+                              nir_channel(b, &intr->def, c),
+                              zero);
+      }
+
+      nir_def *vec = nir_vec(b, comps, intr->def.num_components);
+      nir_def_rewrite_uses_after(&intr->def, vec);
+      return true;
+   }
+
+   case nir_intrinsic_store_ssbo: {
+      if (!common->robust_buffer_access2)
+         return false;
+
+      nir_def *value = intr->src[0].ssa;
+      nir_def *offset = intr->src[2].ssa;
+      const unsigned comp_size = value->bit_size / 8;
+      const unsigned write_mask = nir_intrinsic_write_mask(intr);
+      nir_def *size = nir_get_ssbo_size(b, 32, intr->src[1].ssa);
+      nir_def *left = nir_bcsel(b,
+                                nir_ult(b, offset, size),
+                                nir_isub(b, size, offset),
+                                nir_imm_int(b, 0));
+
+      nir_push_if(b,
+                  nir_uge_imm(b, left, util_last_bit(write_mask) * comp_size));
+      nir_builder_instr_insert(b, nir_instr_clone(b->shader, &intr->instr));
+
+      if (!util_is_power_of_two_or_zero(write_mask)) {
+         nir_push_else(b, NULL);
+
+         /* The last component is known to be out of bounds. */
+         const unsigned last = util_last_bit(write_mask) - 1;
+         u_foreach_bit (c, write_mask & ~BITFIELD_BIT(last)) {
+            nir_push_if(b, nir_uge_imm(b, left, (c + 1) * comp_size));
+            nir_store_ssbo(b,
+                           nir_channel(b, value, c),
+                           intr->src[1].ssa,
+                           nir_iadd_imm(b, offset, c * comp_size),
+                           .access = nir_intrinsic_access(intr),
+                           .align_mul = comp_size,
+                           .align_offset = 0);
+            nir_pop_if(b, NULL);
+         }
+      }
+
+      nir_pop_if(b, NULL);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+
+   case nir_intrinsic_image_deref_load: {
+      enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+
+      if (!common->robust_image_access2 || dim == GLSL_SAMPLER_DIM_MS)
+         return false;
+
+      const bool is_array = nir_intrinsic_image_array(intr);
+      const unsigned num_coords = nir_image_intrinsic_coord_components(intr);
+      const bool is_cube = dim == GLSL_SAMPLER_DIM_CUBE;
+      nir_def *coord = intr->src[1].ssa;
+      nir_def *size = nir_image_deref_size(b,
+                                           num_coords - (is_cube && !is_array),
+                                           32,
+                                           intr->src[0].ssa,
+                                           nir_imm_int(b, 0),
+                                           .image_dim = dim,
+                                           .image_array = is_array);
+      if (is_cube) {
+         nir_def *faces =
+            is_array ? nir_imul_imm(b, nir_channel(b, size, 2), 6)
+                     : nir_imm_int(b, 6);
+         size = nir_vec3(b, nir_channel(b, size, 0), nir_channel(b, size, 1),
+                         faces);
+      }
+
+      nir_def *in_bounds = nir_ball(
+         b,
+         nir_ult(b, nir_trim_vector(b, coord, num_coords), size));
+
+      /* Only the first coordinate leaves the image, the layer must exist. */
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < coord->num_components; ++c) {
+         comps[c] = nir_channel(b, coord, c);
+         if (c < num_coords) {
+            comps[c] =
+               nir_bcsel(b, in_bounds, comps[c], nir_imm_int(b, c ? 0 : -1));
+         }
+      }
+
+      nir_src_rewrite(&intr->src[1], nir_vec(b, comps, coord->num_components));
+      return true;
+   }
+
+   default:
+      return false;
+   }
+}
+
+/** Accesses that lower_robust2() doesn't handle. */
+static bool robustness1_filter(const nir_intrinsic_instr *intr,
+                               const void *data)
+{
+   const pco_common_data *common = data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+      if (common->robust_buffer_access2)
+         return false;
+      break;
+
+   case nir_intrinsic_image_deref_load:
+      if (common->robust_image_access2 &&
+          nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_MS)
+         return false;
+      break;
+
+   default:
+      break;
+   }
+
+   return robustness_filter(intr, data);
 }
 
 /**
@@ -1554,11 +1731,21 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_constant_folding);
    pco_nir_promote_ubos(nir, data);
 
+   if (data->common.robust_buffer_access2 ||
+       data->common.robust_image_access2) {
+      NIR_PASS(_,
+               nir,
+               nir_shader_intrinsics_pass,
+               lower_robust2,
+               nir_metadata_none,
+               &data->common);
+   }
+
    if (data->common.robust_buffer_access || data->common.robust_image_access) {
       NIR_PASS(_,
                nir,
                nir_lower_robust_access,
-               robustness_filter,
+               robustness1_filter,
                &data->common);
    }
 
@@ -1574,7 +1761,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (data->common.robust_image_access)
-      NIR_PASS(_, nir, pco_nir_lower_robust_fetch);
+      NIR_PASS(_, nir, pco_nir_lower_robust_fetch, data->common.robust_image_access2);
 
    if (data->common.null_descriptor) {
       NIR_PASS(_,

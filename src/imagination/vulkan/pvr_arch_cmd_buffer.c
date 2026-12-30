@@ -5785,8 +5785,9 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
             &state->vertex_bindings[attribute->binding_index];
          pvr_dev_addr_t addr;
 
-         if (binding->size <
-             (attribute->offset + attribute->attrib_size_in_bytes)) {
+         if (attribute->binding_index == PVR_PDS_ROBUSTNESS_BUFFER_BINDING ||
+             binding->size <
+                (attribute->offset + attribute->attrib_size_in_bytes)) {
             /* Replace with load from robustness buffer when no attribute is in
              * range
              */
@@ -5892,17 +5893,13 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
             dynamic_state->vi_binding_strides[attribute->binding_index];
          uint32_t max_index;
 
-         /* If the stride is 0 then all attributes use the same single
-          * element from the binding so the index can only be up to 0.
-          */
-         if (bound_size < attribute_end || stride == 0) {
+         if (bound_size < attribute_end) {
             max_index = 0;
+         } else if (stride == 0) {
+            /* All vertices use the same element. */
+            max_index = UINT32_MAX;
          } else {
-            max_index = (uint32_t)(bound_size / stride) - 1;
-
-            /* There's one last attribute that can fit in. */
-            if (bound_size % stride >= attribute_end)
-               max_index++;
+            max_index = MIN2((bound_size - attribute_end) / stride, UINT32_MAX);
          }
 
          PVR_WRITE(dword_buffer,

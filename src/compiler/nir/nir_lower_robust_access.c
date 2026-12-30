@@ -51,8 +51,16 @@ rewrite_offset(nir_builder *b, nir_intrinsic_instr *instr,
    const uint32_t access_size = instr->num_components * type_sz;
    nir_def *max_access_offset =
       nir_iadd_imm(b, instr->src[offset_src].ssa, access_size - 1);
+   nir_def *out_of_bounds = nir_uge(b, max_access_offset, size);
+
+   /* The end of a vector access can wrap around. */
+   if (instr->num_components > 1) {
+      out_of_bounds = nir_ior(b, out_of_bounds,
+                              nir_uge(b, instr->src[offset_src].ssa, size));
+   }
+
    nir_def *offset =
-      nir_bcsel(b, nir_uge(b, max_access_offset, size), nir_imm_int(b, 0),
+      nir_bcsel(b, out_of_bounds, nir_imm_int(b, 0),
                 instr->src[offset_src].ssa);
 
    /* Rewrite offset */
@@ -108,6 +116,12 @@ predicate_offset(nir_builder *b, nir_intrinsic_instr *instr, uint32_t type_sz,
    nir_def *max_access_offset =
       nir_iadd_imm(b, instr->src[offset_src].ssa, access_size - 1);
    nir_def *valid = nir_ult(b, max_access_offset, size);
+
+   /* The end of a vector access can wrap around. */
+   if (components > 1) {
+      valid = nir_iand(b, valid,
+                       nir_ult(b, instr->src[offset_src].ssa, size));
+   }
 
    wrap_in_if(b, instr, valid, false);
 }

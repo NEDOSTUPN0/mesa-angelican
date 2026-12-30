@@ -1057,7 +1057,15 @@ struct pvr_pds_vertex_primary_program_input {
    uint16_t base_vertex_register;
    uint16_t draw_index_register;
    uint16_t view_index_register;
+
+   /* Fetch zeros for vertices out of bounds instead of the first vertex. */
+   bool zero_out_of_bounds;
 };
+
+/* Binding index in entries of type ROBUST_VERTEX_ATTRIBUTE_ADDRESS that
+ * always use the robustness buffer.
+ */
+#define PVR_PDS_ROBUSTNESS_BUFFER_BINDING (0xff)
 
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_NULL (0)
 #define PVR_PDS_CONST_MAP_ENTRY_TYPE_LITERAL64 (1)

@@ -475,6 +475,8 @@ void pvr_pds_generate_vertex_primary_program(
 
    uint32_t max_index_temp = PVR_INVALID_TEMP;
    uint32_t current_index_temp = PVR_INVALID_TEMP;
+   uint32_t address_temp = PVR_INVALID_TEMP;
+   uint32_t robust_address_const = 0;
 
    uint32_t index_id_temp = PVR_INVALID_TEMP;
    uint32_t base_instance_ID_temp = PVR_INVALID_TEMP;
@@ -692,6 +694,24 @@ void pvr_pds_generate_vertex_primary_program(
             pvr_get_temps(&temp_usage, RESERVE_64BIT, "uMaxIndex");
          current_index_temp =
             pvr_get_temps(&temp_usage, RESERVE_64BIT, "uCurrentIndex");
+
+         if (input_program->zero_out_of_bounds && input_program->dma_count) {
+            struct pvr_const_map_entry_robust_vertex_attribute_address *entry;
+
+            address_temp =
+               pvr_get_temps(&temp_usage, RESERVE_64BIT, "uAddress");
+            robust_address_const = pvr_find_constant(const_usage,
+                                                     RESERVE_64BIT,
+                                                     "uRobustAddress");
+
+            entry = pvr_prepare_next_pds_const_map_entry(&entry_write_state,
+                                                         sizeof(*entry));
+            memset(entry, 0, sizeof(*entry));
+            entry->type =
+               PVR_PDS_CONST_MAP_ENTRY_TYPE_ROBUST_VERTEX_ATTRIBUTE_ADDRESS;
+            entry->const_offset = robust_address_const;
+            entry->binding_index = PVR_PDS_ROBUSTNESS_BUFFER_BINDING;
+         }
 
          PVR_PDS_MODE_TOGGLE(code,
                              instruction,
@@ -1287,6 +1307,31 @@ void pvr_pds_generate_vertex_primary_program(
                                                                 */
                                    ));
 
+            uint32_t address = R64_C((const_base + 4) >> 1);
+
+            if (input_program->zero_out_of_bounds) {
+               /* address = in bounds ? attribute : robustness buffer */
+               PVR_PDS_MODE_TOGGLE(
+                  code,
+                  instruction,
+                  pvr_pds_inst_encode_add64(0, /* cc */
+                                            0, /* ALUM */
+                                            0, /* SNA */
+                                            R64_C((const_base + 4) >> 1),
+                                            R64_T(zero_temp >> 1),
+                                            R64TP_T(address_temp >> 1)));
+               PVR_PDS_MODE_TOGGLE(
+                  code,
+                  instruction,
+                  pvr_pds_inst_encode_add64(1, /* cc */
+                                            0, /* ALUM */
+                                            0, /* SNA */
+                                            R64_C(robust_address_const >> 1),
+                                            R64_T(zero_temp >> 1),
+                                            R64TP_T(address_temp >> 1)));
+               address = R64_T(address_temp >> 1);
+            }
+
             PVR_PDS_MODE_TOGGLE(code,
                                 instruction,
                                 pvr_pds_inst_encode_ddmad(
@@ -1294,9 +1339,7 @@ void pvr_pds_generate_vertex_primary_program(
                                    0, /* END */
                                    R32_C(const_base + 3), /* SRC0 (REGS32) */
                                    current_index_temp, /* SRC1 (REGS32T) */
-                                   R64_C((const_base + 4) >> 1), /* SRC2
-                                                                  * (REGS64)
-                                                                  */
+                                   address, /* SRC2 (REGS64) */
                                    (const_base + 6) >> 1 /* SRC3 (REGS64C) */
                                    ));
          } else {

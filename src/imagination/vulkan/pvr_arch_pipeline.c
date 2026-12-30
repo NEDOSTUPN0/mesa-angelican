@@ -223,7 +223,9 @@ static inline size_t pvr_pds_get_max_vertex_program_const_map_size_in_bytes(
       (!robust_buffer_access)
          ? sizeof(struct pvr_const_map_entry_vertex_attribute_address)
          : sizeof(struct pvr_const_map_entry_robust_vertex_attribute_address) +
-              sizeof(struct pvr_const_map_entry_vertex_attribute_max_index);
+              sizeof(struct pvr_const_map_entry_vertex_attribute_max_index) +
+              /* Address of the robustness buffer. */
+              sizeof(struct pvr_const_map_entry_robust_vertex_attribute_address);
 
    /* If has_pds_ddmadt the DDMAD control word is now a DDMADT control word
     * and is increased by one DWORD to contain the data for the DDMADT's
@@ -388,6 +390,7 @@ static VkResult pvr_pds_vertex_attrib_programs_create_and_upload(
    pvr_pds_attrib_programs_array_ptr programs_out_ptr)
 {
    struct pvr_pds_vertex_primary_program_input input = {
+      .zero_out_of_bounds = device->vk.enabled_features.robustBufferAccess2,
       .dma_list = dma_descriptions,
       .dma_count = dma_count,
    };
@@ -1527,8 +1530,7 @@ static void pvr_graphics_pipeline_setup_vertex_dma(
        * access, and later on by the driver to write the correct robustness
        * buffer address to DMA the fallback values from.
        */
-      dma_desc->robustness_buffer_offset =
-         pvr_get_robustness_buffer_format_offset(attribute->format);
+      dma_desc->robustness_buffer_offset = 0;
 
       /* Used by later on by the driver to figure out if the buffer is being
        * accessed out of bounds, for robust buffer access.
@@ -2897,7 +2899,12 @@ static void pvr_early_init_shader_data(pco_data *data,
    data->common.robust_buffer_access =
       device->vk.enabled_features.robustBufferAccess;
    data->common.robust_image_access =
-      device->vk.enabled_features.robustImageAccess;
+      device->vk.enabled_features.robustImageAccess ||
+      device->vk.enabled_features.robustImageAccess2;
+   data->common.robust_buffer_access2 =
+      device->vk.enabled_features.robustBufferAccess2;
+   data->common.robust_image_access2 =
+      device->vk.enabled_features.robustImageAccess2;
 
    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
 

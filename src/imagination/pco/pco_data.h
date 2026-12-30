@@ -268,6 +268,8 @@ typedef struct _pco_common_data {
    bool io_lowered; /** Register offsets are in dwords. */
    bool robust_buffer_access;
    bool robust_image_access;
+   bool robust_buffer_access2; /** Zeros for each missing component. */
+   bool robust_image_access2; /** Format conversion for missing texels. */
    bool null_descriptor;
    bool image_2d_view_of_3d;
    bool sampler_2d_view_of_3d;
