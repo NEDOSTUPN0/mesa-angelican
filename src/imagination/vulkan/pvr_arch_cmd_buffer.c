@@ -149,9 +149,12 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          pvr_bo_suballoc_free(sub_cmd->gfx.scissor_bo);
          if (sub_cmd->is_dynamic_render && !secondary_cont) {
             pvr_rstate_entry_remove(cmd_buffer->device, sub_cmd->gfx.rstate);
-            pvr_dynamic_render_info_destroy(cmd_buffer->device,
-                                            cmd_buffer,
-                                            sub_cmd->gfx.dr_info);
+            if (sub_cmd->gfx.dr_info &&
+                --sub_cmd->gfx.dr_info->ref_count == 0) {
+               pvr_dynamic_render_info_destroy(cmd_buffer->device,
+                                               cmd_buffer,
+                                               sub_cmd->gfx.dr_info);
+            }
          }
          break;
 
@@ -3036,6 +3039,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                state->render_pass_info.hw_render->multiview_enabled;
             sub_cmd->gfx.hw_render_idx = 0;
             sub_cmd->gfx.dr_info = state->render_pass_info.dr_info;
+            sub_cmd->gfx.dr_info->ref_count++;
          } else {
             sub_cmd->gfx.hw_render_idx =
                state->render_pass_info.current_hw_subpass;
@@ -3454,7 +3458,7 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
       vb[firstBinding + i] = (struct pvr_vertex_binding){
          .buffer = buffer,
          .offset = pOffsets[i],
-         .size = vk_buffer_range(&buffer->vk, pOffsets[i], size),
+         .size = buffer ? vk_buffer_range(&buffer->vk, pOffsets[i], size) : 0,
       };
    }
 
@@ -5816,7 +5820,7 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
          uint32_t stride =
             dynamic_state->vi_binding_strides[ddmadt_src3->binding_index];
          uint32_t valid_buffer_size =
-            binding->buffer->vk.size - binding->offset - ddmadt_src3->offset;
+            MAX2(binding->size, ddmadt_src3->offset) - ddmadt_src3->offset;
          uint32_t attrib_size = ddmadt_src3->attrib_size_in_bytes;
          uint32_t dma_size = ddmadt_src3->size_in_dwords * 4;
          uint64_t control_qword;
@@ -5879,7 +5883,7 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
             (struct pvr_const_map_entry_vertex_attribute_max_index *)entries;
          const struct pvr_vertex_binding *const binding =
             &state->vertex_bindings[attribute->binding_index];
-         const uint64_t bound_size = binding->buffer->vk.size - binding->offset;
+         const uint64_t bound_size = binding->size;
          const uint32_t attribute_end =
             attribute->offset + attribute->attrib_size_in_bytes;
          const struct vk_dynamic_graphics_state *dynamic_state =
@@ -10732,8 +10736,6 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
    if (result != VK_SUCCESS)
       return result;
 
-   cmd_buffer->state.current_sub_cmd->gfx.dr_info = prev_sub_cmd->gfx.dr_info;
-   prev_sub_cmd->gfx.dr_info = NULL;
    assert(cmd_buffer->state.current_sub_cmd->gfx.dr_info ==
           cmd_buffer->state.render_pass_info.dr_info);
 

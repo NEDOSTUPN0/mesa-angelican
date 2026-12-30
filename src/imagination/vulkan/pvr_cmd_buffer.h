@@ -131,6 +131,9 @@ struct pvr_color_attachment_output_map {
 };
 
 struct pvr_dynamic_render_info {
+   /* Number of sub-commands that use this, a render can be split. */
+   uint32_t ref_count;
+
    /* Inputs */
    struct pvr_render_pass_attachment *attachments;
    uint32_t attachment_count;

@@ -175,6 +175,13 @@ static VkResult pvr_pds_fragment_program_create(
    return VK_SUCCESS;
 }
 
+/* Reads from null vertex buffers go to the robustness buffer as well. */
+static bool robust_vertex_fetch(const struct pvr_device *device)
+{
+   return device->vk.enabled_features.robustBufferAccess ||
+          device->vk.enabled_features.nullDescriptor;
+}
+
 static inline size_t pvr_pds_get_max_vertex_program_const_map_size_in_bytes(
    const struct pvr_device_info *dev_info,
    bool robust_buffer_access)
@@ -254,7 +261,7 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
    const size_t const_entries_size_in_bytes =
       pvr_pds_get_max_vertex_program_const_map_size_in_bytes(
          &device->pdevice->dev_info,
-         device->vk.enabled_features.robustBufferAccess);
+         robust_vertex_fetch(device));
    struct pvr_pds_upload *const program = &program_out->program;
    struct pvr_pds_info *const info = &program_out->info;
    struct pvr_const_map_entry *new_entries;
@@ -281,7 +288,7 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
       input,
       NULL,
       info,
-      device->vk.enabled_features.robustBufferAccess,
+      robust_vertex_fetch(device),
       &device->pdevice->dev_info);
 
    code_size_in_dwords = info->code_size_in_dwords;
@@ -302,7 +309,7 @@ static VkResult pvr_pds_vertex_attrib_program_create_and_upload(
       input,
       staging_buffer,
       info,
-      device->vk.enabled_features.robustBufferAccess,
+      robust_vertex_fetch(device),
       &device->pdevice->dev_info);
 
    assert(info->code_size_in_dwords <= code_size_in_dwords);
