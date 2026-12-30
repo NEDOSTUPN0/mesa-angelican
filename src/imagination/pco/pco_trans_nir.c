@@ -1436,6 +1436,24 @@ static pco_instr *trans_store_global(trans_ctx *tctx,
    pco_comp(&tctx->b, data_comp, addr_data, pco_ref_val16(2));
 
    switch (bits) {
+   case 8:
+      return pco_st8(&tctx->b,
+                     pco_ref_bits(data_comp, 32),
+                     pco_ref_drc(PCO_DRC_0),
+                     pco_ref_imm8(chans),
+                     addr_data,
+                     pco_ref_null(),
+                     .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
+
+   case 16:
+      return pco_st16(&tctx->b,
+                     pco_ref_bits(data_comp, 32),
+                     pco_ref_drc(PCO_DRC_0),
+                     pco_ref_imm8(chans),
+                     addr_data,
+                     pco_ref_null(),
+                     .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
+
    case 32:
       return pco_st32(&tctx->b,
                       data_comp,
@@ -1626,6 +1644,24 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
    pco_comp(&tctx->b, data_comp, addr_data, pco_ref_val16(2));
 
    switch (bits) {
+   case 8:
+      return pco_st8(&tctx->b,
+                     pco_ref_bits(data_comp, 32),
+                     pco_ref_drc(PCO_DRC_0),
+                     pco_ref_imm8(chans),
+                     addr_data,
+                     pco_ref_null(),
+                     .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
+
+   case 16:
+      return pco_st16(&tctx->b,
+                     pco_ref_bits(data_comp, 32),
+                     pco_ref_drc(PCO_DRC_0),
+                     pco_ref_imm8(chans),
+                     addr_data,
+                     pco_ref_null(),
+                     .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
+
    case 32:
       return pco_st32(&tctx->b,
                       data_comp,
@@ -3726,15 +3762,38 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
       unpck = false;
       break;
 
-   /* Just consume/treat as 32-bit for now. */
-   /* TODO: support non-32 bit vars. */
+   /* 8 and 16-bit values are in 32-bit registers with undefined upper bits. */
+   case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_i2i32:
+   case nir_op_u2u8:
    case nir_op_u2u16:
-   case nir_op_u2u32:
+   case nir_op_u2u32: {
+      unsigned src_bits = pco_ref_get_bits(src);
+      bool widen = pco_ref_get_bits(dest) > src_bits;
+
       dest = pco_ref_bits(dest, 32);
       src = pco_ref_bits(src, 32);
-      return pco_mov(&tctx->b, dest, src);
+
+      if (!widen)
+         return pco_mov(&tctx->b, dest, src);
+
+      pco_ref imm = pco_ref_new_ssa32(tctx->func);
+
+      if (op == nir_op_u2u16 || op == nir_op_u2u32) {
+         pco_movi32(&tctx->b, imm, pco_ref_imm32(BITFIELD_MASK(src_bits)));
+         return pco_logical(&tctx->b,
+                            dest,
+                            pco_ref_null(),
+                            src,
+                            pco_ref_null(),
+                            imm,
+                            .logiop = PCO_LOGIOP_AND);
+      }
+
+      pco_movi32(&tctx->b, imm, pco_ref_imm32(src_bits));
+      return pco_ibfe(&tctx->b, dest, src, pco_zero, imm);
+   }
 
    case nir_op_i2f32:
    case nir_op_u2f32:
@@ -4016,6 +4075,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_bcsel:
+      if (pco_ref_get_bits(dest) != 1) {
+         dest = pco_ref_bits(dest, 32);
+         src[1] = pco_ref_bits(src[1], 32);
+         src[2] = pco_ref_bits(src[2], 32);
+      }
+
       instr = pco_bcsel(&tctx->b, dest, src[0], src[1], src[2]);
       break;
 
@@ -4292,12 +4357,13 @@ static pco_instr *trans_undef(trans_ctx *tctx, nir_undef_instr *undef)
       return pco_mov(&tctx->b, dest, pco_ref_bits(pco_zero, 1));
    }
 
-   assert(num_bits == 32);
+   assert(num_bits <= 32);
 
    if (pco_ref_is_scalar(dest)) {
       assert(chans == 1);
 
-      pco_ref imm = pco_ref_imm(0, pco_bits(num_bits), pco_ref_get_dtype(dest));
+      dest = pco_ref_bits(dest, 32);
+      pco_ref imm = pco_ref_imm(0, PCO_BITS_32, pco_ref_get_dtype(dest));
 
       return pco_movi32(&tctx->b, dest, imm);
    }

@@ -301,7 +301,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderClipDistance = true,
       .shaderCullDistance = true,
       .shaderFloat64 = false,
-      .shaderInt64 = false,
+      .shaderInt64 = true,
       .shaderInt16 = false,
       .shaderResourceResidency = false,
       .shaderResourceMinLod = false,

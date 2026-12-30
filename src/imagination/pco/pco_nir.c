@@ -74,8 +74,6 @@ static const nir_shader_compiler_options nir_options = {
 
    .lower_int64_options = ~0U,
    .lower_pack_64_2x32 = true,
-   .lower_pack_64_2x32_split = true,
-   .lower_unpack_64_2x32_split = true,
 
    .lower_interpolate_at = true,
 
@@ -699,6 +697,13 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    }
 
    if (bit_size > 32 || hole_size > 0)
+      return false;
+
+   /* Smaller accesses are single elements. */
+   if (bit_size < 32 && num_components > 1)
+      return false;
+
+   if (nir_combined_align(align_mul, align_offset) < bit_size / 8)
       return false;
 
    if (!nir_num_components_valid(num_components))
@@ -1332,6 +1337,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                &data->common);
    }
 
+   /* After the bounds checks, which are done for the original size. */
+   NIR_PASS(_, nir, pco_nir_lower_mem_access);
+
    if (nir->info.stage == MESA_SHADER_COMPUTE &&
        (PCO_DEBUG(GLOBAL_SHMEM) ||
         should_spill_shmem(ctx, nir->info.shared_size))) {
@@ -1585,6 +1593,11 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    } while (progress);
 
    NIR_PASS(_, nir, nir_opt_uadd_carry, 32);
+
+   NIR_PASS(_, nir, nir_lower_int64);
+   NIR_PASS(_, nir, nir_lower_64bit_phis);
+   NIR_PASS(_, nir, nir_lower_pack);
+   NIR_PASS(_, nir, pco_nir_lower_small_types);
 
    pco_nir_opt(ctx, nir, data, false);
 

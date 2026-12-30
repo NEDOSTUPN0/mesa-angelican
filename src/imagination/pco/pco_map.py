@@ -2900,23 +2900,24 @@ group_map(O_TSTZ,
    ]
 )
 
-group_map(O_ST32,
-   hdr=(I_IGRP_HDR_MAIN, [
-      ('oporg', 'be'),
-      ('olchk', OM_OLCHK),
-      ('w1p', False),
-      ('w0p', False),
-      ('cc', OM_EXEC_CND),
-      ('end', OM_END),
-      ('atom', OM_ATOM),
-      ('rpt', 1)
-   ]),
-   enc_ops=[('backend', O_ST, [], [SRC(0), 'pco_ref_imm8(PCO_DSIZE_32BIT)', SRC(1), SRC(2), SRC(3), SRC(4)], [(OM_MCU_CACHE_MODE_ST, OM_MCU_CACHE_MODE_ST), (OM_IDF, OM_IDF)])],
-   srcs=[
-      ('s[0]', ('backend', SRC(0)), 's0'),
-      ('s[3]', ('backend', SRC(4)), 's3')
-   ]
-)
+for op, dsize in [(O_ST8, 8), (O_ST16, 16), (O_ST32, 32)]:
+   group_map(op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'be'),
+         ('olchk', OM_OLCHK),
+         ('w1p', False),
+         ('w0p', False),
+         ('cc', OM_EXEC_CND),
+         ('end', OM_END),
+         ('atom', OM_ATOM),
+         ('rpt', 1)
+      ]),
+      enc_ops=[('backend', O_ST, [], [SRC(0), f'pco_ref_imm8(PCO_DSIZE_{dsize}BIT)', SRC(1), SRC(2), SRC(3), SRC(4)], [(OM_MCU_CACHE_MODE_ST, OM_MCU_CACHE_MODE_ST), (OM_IDF, OM_IDF)])],
+      srcs=[
+         ('s[0]', ('backend', SRC(0)), 's0'),
+         ('s[3]', ('backend', SRC(4)), 's3')
+      ]
+   )
 
 group_map(O_ST32_REGBL,
    hdr=(I_IGRP_HDR_MAIN, [

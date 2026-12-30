@@ -39,7 +39,8 @@ bool pco_schedule(pco_shader *shader)
 
             b = pco_builder_create(func, pco_cursor_after_instr(instr));
 
-            if ((instr->op == PCO_OP_ST32 || instr->op == PCO_OP_ST32_REGBL) &&
+            if ((instr->op == PCO_OP_ST8 || instr->op == PCO_OP_ST16 ||
+                 instr->op == PCO_OP_ST32 || instr->op == PCO_OP_ST32_REGBL) &&
                 pco_instr_get_idf(instr)) {
                pco_ref addr = pco_ref_chans(instr->src[3], 2);
                pco_idf(&b, *psrc, addr);
