@@ -35,6 +35,20 @@ extern "C" {
 void
 zink_suspend_queries(struct zink_context *ctx);
 
+bool
+zink_has_pipeline_statistics(struct zink_context *ctx);
+
+struct zink_emulated_stats {
+   struct list_head queries;
+   uint64_t counts[PIPE_STAT_QUERY_COUNT];
+};
+
+void
+zink_begin_emulated_stats(struct zink_context *ctx, struct zink_emulated_stats *stats);
+
+void
+zink_end_emulated_stats(struct zink_context *ctx, struct zink_emulated_stats *stats);
+
 void
 zink_resume_queries(struct zink_context *ctx);
 

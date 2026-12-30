@@ -265,6 +265,8 @@ enum zink_debug {
    ZINK_DEBUG_NOGENERAL = (1<<22),
    ZINK_DEBUG_RPSTORES = (1<<23),
    ZINK_DEBUG_PERFINFO = (1<<24),
+   ZINK_DEBUG_EMUGS = (1<<25),
+   ZINK_DEBUG_NOGS = (1<<26),
 };
 
 enum zink_pv_emulation_primitive {
@@ -330,6 +332,8 @@ struct zink_vertex_elements_hw_state {
 };
 
 struct zink_vertex_elements_state {
+   unsigned replay_count;
+   struct pipe_vertex_element replay_elements[PIPE_MAX_ATTRIBS];
    /* decomposed attributes read only a single component for format compatibility */
    bool has_decomposed_attrs;
    struct {
@@ -909,6 +913,13 @@ struct zink_shader {
          struct zink_shader *parent; // for a generated gs this points to the shader that "owns" it
 
          bool is_generated; // if this is a driver-created shader (e.g., tcs)
+         bool identity_gs;
+         bool position_vs;
+         uint16_t replay_count;
+         uint16_t *strip_indices;
+         nir_shader *replay_vs;
+         nir_shader *preprocess;
+         struct pipe_tessellation_factors *fixed_levels;
       } non_fs;
 
       struct {
@@ -918,6 +929,7 @@ struct zink_shader {
           */
          uint32_t legacy_shadow_mask;
          nir_variable *fbfetch; //for fs output
+         nir_shader *primitive_id_fs;
       } fs;
    };
 };
@@ -1561,6 +1573,7 @@ struct zink_screen {
    bool can_hic_shader_read;
 
    uint32_t gfx_queue;
+   bool gfx_compute, emulate_stages;
    uint32_t video_decode_queue;
    uint32_t sparse_queue;
    uint32_t max_queues;
@@ -1872,6 +1885,9 @@ struct zink_context {
 
    pipe_draw_func draw_vbo[2]; //batch changed
    pipe_draw_buffers_func draw_vbo_buffers[2]; //batch changed
+   pipe_draw_func native_draw[2];
+   pipe_draw_buffers_func native_draw_buffers[2];
+   struct zink_replay_elements *replay_elements;
    pipe_draw_vertex_state_func draw_state[2]; //batch changed
    pipe_launch_grid_func launch_grid[2]; //batch changed
    pipe_draw_mesh_tasks_func draw_mesh_tasks[2]; //batch changed
@@ -2015,6 +2031,7 @@ struct zink_context {
    struct list_head suspended_queries;
    struct list_head primitives_generated_queries;
    struct zink_query *vertices_query;
+   uint64_t *emulated_counts;
    bool disable_fs;
    bool disable_color_writes;
    bool was_line_loop;

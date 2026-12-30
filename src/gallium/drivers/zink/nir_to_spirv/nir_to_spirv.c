@@ -1500,6 +1500,8 @@ emit_bo(struct ntv_context *ctx, struct nir_variable *var, bool aliased)
 
    if (aliased)
       spirv_builder_emit_decoration(&ctx->builder, var_id, SpvDecorationAliased);
+   if (ssbo && ctx->stage == MESA_SHADER_VERTEX && !ctx->nir->info.writes_memory)
+      spirv_builder_emit_decoration(&ctx->builder, var_id, SpvDecorationNonWritable);
 
    unsigned idx = bitsize >> 4;
    assert(idx < ARRAY_SIZE(ctx->ssbos));

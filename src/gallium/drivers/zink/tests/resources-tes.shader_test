@@ -1,0 +1,40 @@
+[require]
+GLSL >= 4.30
+
+[vertex shader]
+#version 430
+void main() { gl_Position = vec4(0); }
+
+[tessellation evaluation shader]
+#version 430
+layout(quads, equal_spacing) in;
+layout(std430, binding = 0) readonly buffer Values { float blue; };
+layout(std140) uniform Params { float red; };
+uniform sampler2D tex;
+out vec4 result;
+void main() {
+   gl_Position = vec4(gl_TessCoord.xy * 2 - 1, 0, 1);
+   result = vec4(red, texelFetch(tex, ivec2(0), 0).g, blue, 1);
+}
+
+[fragment shader]
+#version 430
+in vec4 result;
+out vec4 color;
+void main() { color = result; }
+
+[test]
+clear color 0 0 0 0
+clear
+texture rgbw 0 (8, 8)
+uniform int tex 0
+uniform float red 1.0
+ssbo 0 16
+ssbo 0 subdata float 0 1.0
+patch parameter vertices 3
+draw arrays GL_PATCHES 0 3
+probe all rgba 1 0 1 1
+uniform float red 0.0
+ssbo 0 subdata float 0 0.5
+draw arrays GL_PATCHES 0 3
+probe all rgba 0 0 0.5 1

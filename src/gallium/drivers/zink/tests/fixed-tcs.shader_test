@@ -1,0 +1,42 @@
+[require]
+GLSL >= 4.00
+
+[vertex shader]
+#version 400
+void main() { gl_Position = vec4(0); }
+
+[tessellation control shader]
+#version 400
+layout(vertices = 1) out;
+void main() {
+   gl_TessLevelOuter[0] = 4;
+   gl_TessLevelOuter[1] = 4;
+   gl_TessLevelOuter[2] = 4;
+   gl_TessLevelOuter[3] = 4;
+   gl_TessLevelInner[0] = 4;
+   gl_TessLevelInner[1] = 4;
+}
+
+[tessellation evaluation shader]
+#version 400
+layout(quads, fractional_even_spacing, cw) in;
+out float intensity;
+void main() {
+   vec2 xy = gl_TessCoord.xy * 2 - 1;
+   intensity = 1 - abs(xy.x);
+   gl_Position = vec4(xy, 0, 1);
+}
+
+[fragment shader]
+#version 400
+in float intensity;
+out vec4 color;
+void main() { color = vec4(gl_FrontFacing, intensity > 0.5, false, true); }
+
+[test]
+clear color 1 0 1 1
+clear
+patch parameter vertices 1
+draw arrays GL_PATCHES 0 1
+relative probe rect rgba (0.3, 0.05, 0.4, 0.9) (0, 1, 0, 1)
+relative probe rect rgba (0.05, 0.05, 0.15, 0.9) (0, 0, 0, 1)

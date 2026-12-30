@@ -15,6 +15,7 @@ files_libzink = files(
   'zink_fence.c',
   'zink_format.c',
   'zink_pipeline.c',
+  'zink_preprocess.c',
   'zink_program.c',
   'zink_query.c',
   'zink_render_pass.c',

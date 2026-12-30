@@ -1,0 +1,47 @@
+[require]
+GLSL >= 1.50
+
+[vertex shader]
+#version 150
+in vec4 position;
+void main() { gl_Position = position; }
+
+[geometry shader]
+#version 150
+layout(points) in;
+layout(triangle_strip, max_vertices = 4) out;
+flat out int id;
+void main() {
+   vec4 center = gl_in[0].gl_Position;
+   gl_Position = center + vec4(-0.5, -1, 0, 0);
+   id = 2;
+   EmitVertex();
+   gl_Position = center + vec4(0.5, -1, 0, 0);
+   id = 2;
+   EmitVertex();
+   gl_Position = center + vec4(-0.5, 1, 0, 0);
+   id = gl_PrimitiveIDIn;
+   EmitVertex();
+   gl_Position = center + vec4(0.5, 1, 0, 0);
+   id = gl_PrimitiveIDIn;
+   EmitVertex();
+   EndPrimitive();
+}
+
+[fragment shader]
+#version 150
+flat in int id;
+out vec4 color;
+void main() { color = vec4(id == 0, id == 1, id == 2, true); }
+
+[vertex data]
+position/float/2
+-0.5 0
+ 0.5 0
+
+[test]
+clear color 0 0 1 1
+clear
+draw arrays GL_POINTS 0 2
+relative probe rect rgba (0.05, 0.05, 0.4, 0.9) (1, 0, 0, 1)
+relative probe rect rgba (0.55, 0.05, 0.4, 0.9) (0, 1, 0, 1)

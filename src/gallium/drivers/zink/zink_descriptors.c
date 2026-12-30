@@ -262,6 +262,11 @@ create_gfx_layout(struct zink_context *ctx, struct zink_descriptor_layout_key **
    } else {
       for (unsigned i = 0; i < ZINK_GFX_SHADER_COUNT; i++)
          init_push_binding(&bindings[i], i, i, vktype);
+      if (screen->emulate_stages) {
+         bindings[MESA_SHADER_GEOMETRY].stageFlags = 0;
+         bindings[MESA_SHADER_TESS_CTRL].stageFlags = 0;
+         bindings[MESA_SHADER_TESS_EVAL].stageFlags = 0;
+      }
    }
    if (fbfetch) {
       bindings[ZINK_GFX_SHADER_COUNT].binding = ZINK_FBFETCH_BINDING;

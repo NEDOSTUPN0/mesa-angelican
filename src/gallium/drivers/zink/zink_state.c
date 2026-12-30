@@ -48,6 +48,10 @@ zink_create_vertex_elements_state(struct pipe_context *pctx,
    if (!ves)
       return NULL;
    ves->hw_state.id = ++ctx->vertex_element_state_counter;
+   if ((zink_debug & ZINK_DEBUG_EMUGS) && num_elements) {
+      ves->replay_count = num_elements;
+      memcpy(ves->replay_elements, elements, num_elements * sizeof(*elements));
+   }
 
    int buffer_map[PIPE_MAX_ATTRIBS];
    for (int j = 0; j < ARRAY_SIZE(buffer_map); ++j)
@@ -78,7 +82,13 @@ zink_create_vertex_elements_state(struct pipe_context *pctx,
       ves->divisor[binding] = MIN2(elem->instance_divisor, screen->info.vdiv_props.maxVertexAttribDivisor);
 
       VkFormat format;
-      if (zink_get_format_props(screen, elem->src_format)->bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)
+      bool force_decompose = (zink_debug & ZINK_DEBUG_NOGS) &&
+                             elem->src_format == PIPE_FORMAT_R8G8B8_UNORM &&
+                             num_elements <= PIPE_MAX_ATTRIBS / 4 &&
+                             (zink_get_format_props(screen, PIPE_FORMAT_R8_UNORM)->bufferFeatures &
+                              VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
+      if (!force_decompose &&
+          (zink_get_format_props(screen, elem->src_format)->bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT))
          format = zink_get_format(screen, elem->src_format);
       else {
          enum pipe_format new_format = zink_decompose_vertex_format(elem->src_format);

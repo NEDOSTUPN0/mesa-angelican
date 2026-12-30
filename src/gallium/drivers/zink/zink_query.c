@@ -55,6 +55,7 @@ struct zink_query_start {
 
 struct zink_query {
    struct threaded_query base;
+   uint64_t emulated;
    enum pipe_query_type type;
 
    /* Everytime the gallium query needs
@@ -681,6 +682,8 @@ get_query_result(struct pipe_context *pctx,
       flags |= PIPE_MAP_THREAD_SAFE;
 
    util_query_clear_result(result, query->type);
+   if (query->type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE)
+      result->u64 = query->emulated;
 
    int num_starts = get_num_starts(query);
    /* no results: return zero */
@@ -891,6 +894,15 @@ update_qbo(struct zink_context *ctx, struct zink_query *q)
    q->needs_update = false;
 }
 
+static bool
+software_statistic(struct zink_context *ctx, struct zink_query *q)
+{
+   return q->type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE &&
+          zink_screen(ctx->base.screen)->emulate_stages &&
+          (q->index == PIPE_STAT_QUERY_GS_INVOCATIONS || q->index == PIPE_STAT_QUERY_GS_PRIMITIVES ||
+           q->index == PIPE_STAT_QUERY_HS_INVOCATIONS || q->index == PIPE_STAT_QUERY_DS_INVOCATIONS);
+}
+
 static void
 begin_query(struct zink_context *ctx, struct zink_query *q)
 {
@@ -993,9 +1005,10 @@ zink_begin_query(struct pipe_context *pctx,
    query->predicate_dirty = true;
 
    util_dynarray_clear(&query->starts);
+   query->emulated = 0;
    query->start_offset = 0;
 
-   if (ctx->in_rp || (query->type == PIPE_QUERY_TIME_ELAPSED)) {
+   if ((ctx->in_rp && !software_statistic(ctx, query)) || (query->type == PIPE_QUERY_TIME_ELAPSED)) {
       begin_query(ctx, query);
    } else {
       /* never directly start queries out of renderpass, always defer */
@@ -1169,7 +1182,7 @@ zink_get_query_result(struct pipe_context *pctx,
       if (query->result_check_counter++ < NOWAIT_CHECK_THRESHOLD)
          return false;
       /* simple queries can use the "fast" path which (probably) avoids directly accessing a syncobj */
-      if (query->buffer_count == 1 && get_num_results(query) == 1 && query->type != PIPE_QUERY_TIME_ELAPSED) {
+      if (!query->emulated && query->buffer_count == 1 && get_num_results(query) == 1 && query->type != PIPE_QUERY_TIME_ELAPSED) {
          struct zink_query_start *start = util_dynarray_top_ptr(&query->starts, struct zink_query_start);
          unsigned query_id = start->vkq[0]->query_id;
          VkResult ret = VKCTX(GetQueryPoolResults)(screen->dev, start->vkq[0]->pool->query_pool, query_id, 1,
@@ -1216,6 +1229,54 @@ suspend_queries(struct zink_context *ctx, bool rp_only)
    }
 }
 
+bool
+zink_has_pipeline_statistics(struct zink_context *ctx)
+{
+   set_foreach(&ctx->bs->active_queries, entry) {
+      const struct zink_query *query = entry->key;
+      if (query->active && query->type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE)
+         return true;
+   }
+   struct zink_query *query;
+   LIST_FOR_EACH_ENTRY(query, &ctx->suspended_queries, active_list) {
+      if (query->type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE)
+         return true;
+   }
+   return false;
+}
+
+void
+zink_begin_emulated_stats(struct zink_context *ctx, struct zink_emulated_stats *stats)
+{
+   list_inithead(&stats->queries);
+   zink_batch_no_rp(ctx);
+   zink_suspend_queries(ctx);
+   struct zink_query *q, *next;
+   LIST_FOR_EACH_ENTRY_SAFE(q, next, &ctx->suspended_queries, active_list) {
+      if (q->type != PIPE_QUERY_PIPELINE_STATISTICS_SINGLE)
+         continue;
+      if (q->index == PIPE_STAT_QUERY_PS_INVOCATIONS ||
+          q->index == PIPE_STAT_QUERY_C_INVOCATIONS ||
+          q->index == PIPE_STAT_QUERY_C_PRIMITIVES)
+         continue;
+      list_delinit(&q->active_list);
+      list_addtail(&q->active_list, &stats->queries);
+   }
+}
+
+void
+zink_end_emulated_stats(struct zink_context *ctx, struct zink_emulated_stats *stats)
+{
+   struct zink_query *q, *next;
+   LIST_FOR_EACH_ENTRY_SAFE(q, next, &stats->queries, active_list) {
+      q->emulated += stats->counts[q->index];
+      list_delinit(&q->active_list);
+      list_addtail(&q->active_list, &ctx->suspended_queries);
+   }
+   if (ctx->in_rp && !ctx->queries_disabled)
+      zink_resume_queries(ctx);
+}
+
 void
 zink_suspend_queries(struct zink_context *ctx)
 {
@@ -1227,6 +1288,8 @@ zink_resume_queries(struct zink_context *ctx)
 {
    struct zink_query *query, *next;
    LIST_FOR_EACH_ENTRY_SAFE(query, next, &ctx->suspended_queries, active_list) {
+      if (software_statistic(ctx, query))
+         continue;
       list_delinit(&query->active_list);
       query->suspended = false;
       if (query->type == PIPE_QUERY_PRIMITIVES_GENERATED)
@@ -1431,6 +1494,10 @@ zink_get_query_result_resource(struct pipe_context *pctx,
    unsigned result_size = result_type <= PIPE_QUERY_TYPE_U32 ? sizeof(uint32_t) : sizeof(uint64_t);
    VkQueryResultFlagBits size_flags = result_type <= PIPE_QUERY_TYPE_U32 ? 0 : VK_QUERY_RESULT_64_BIT;
    unsigned num_queries = get_num_starts(query);
+   if (query->emulated && index != -1) {
+      force_cpu_read(ctx, pquery, result_type, pres, offset);
+      return;
+   }
 
    /* it's possible that a query may have no data at all: write out zeroes to the buffer and return */
    uint64_t u64[4] = {0};

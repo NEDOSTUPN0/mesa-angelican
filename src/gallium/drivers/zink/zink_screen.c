@@ -124,6 +124,8 @@ zink_debug_options[] = {
    { "rploads", ZINK_DEBUG_RPLOADS, "Zap renderpass loads for DONT_CARE" },
    { "nogeneral", ZINK_DEBUG_NOGENERAL, "Disable GENERAL layout usage for supported hardware" },
    { "rpstores", ZINK_DEBUG_RPSTORES, "Zap renderpass stores for DONT_CARE" },
+   { "emugs", ZINK_DEBUG_EMUGS, "Try experimental geometry and tessellation emulation" },
+   { "nogs", ZINK_DEBUG_NOGS, "Test geometry and tessellation without native execution" },
    DEBUG_NAMED_VALUE_END
 };
 
@@ -518,12 +520,12 @@ zink_init_shader_caps(struct zink_screen *screen)
       switch (i) {
       case MESA_SHADER_TESS_CTRL:
       case MESA_SHADER_TESS_EVAL:
-         if (!screen->info.feats.features.tessellationShader ||
-             !screen->info.have_KHR_maintenance2)
+         if (!screen->emulate_stages && (!screen->info.feats.features.tessellationShader ||
+             !screen->info.have_KHR_maintenance2))
             continue;
          break;
       case MESA_SHADER_GEOMETRY:
-         if (!screen->info.feats.features.geometryShader)
+         if (!screen->emulate_stages && !screen->info.feats.features.geometryShader)
             continue;
          break;
       case MESA_SHADER_TASK:
@@ -587,6 +589,13 @@ zink_init_shader_caps(struct zink_screen *screen)
          break;
       }
 
+      bool replay = screen->emulate_stages &&
+                    (i == MESA_SHADER_TESS_CTRL || i == MESA_SHADER_TESS_EVAL ||
+                     i == MESA_SHADER_GEOMETRY);
+      if (replay) {
+         max_in = MIN2(MAX_VARYING, screen->info.props.limits.maxVertexOutputComponents / 4);
+         max_out = max_in;
+      }
       switch (i) {
       case MESA_SHADER_TASK:
       case MESA_SHADER_MESH:
@@ -657,7 +666,13 @@ zink_init_shader_caps(struct zink_screen *screen)
       case MESA_SHADER_TESS_CTRL:
       case MESA_SHADER_TESS_EVAL:
       case MESA_SHADER_GEOMETRY:
-         if (!screen->info.feats.features.vertexPipelineStoresAndAtomics)
+         if (replay) {
+            unsigned available = MIN2(caps->max_shader_buffers,
+                                      screen->info.props.limits.maxDescriptorSetStorageBuffers);
+            if (zink_debug & ZINK_DEBUG_NOGS)
+               available = MIN2(available, 4);
+            caps->max_shader_buffers = available - 1;
+         } else if (!screen->info.feats.features.vertexPipelineStoresAndAtomics)
             caps->max_shader_buffers = 0;
          break;
       case MESA_SHADER_FRAGMENT:
@@ -890,6 +905,8 @@ zink_init_screen_caps(struct zink_screen *screen)
       screen->info.have_EXT_vertex_attribute_divisor;
 
    caps->max_vertex_streams = screen->info.tf_props.maxTransformFeedbackStreams;
+   if (screen->emulate_stages)
+      caps->max_vertex_streams = MIN2(caps->max_vertex_streams, 1);
 
    caps->compute_shader_derivatives = screen->info.have_NV_compute_shader_derivatives;
 
@@ -1046,6 +1063,10 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->max_viewports =
       MIN2(screen->info.props.limits.maxViewports, PIPE_MAX_VIEWPORTS);
+   if (screen->emulate_stages && (!screen->info.feats.features.multiViewport ||
+       !(screen->info.have_EXT_shader_viewport_index_layer ||
+         (screen->spirv_version >= SPIRV_VERSION(1, 5) && screen->info.feats12.shaderOutputViewportIndex))))
+      caps->max_viewports = 1;
 
    caps->image_load_formatted =
       screen->info.feats.features.shaderStorageImageReadWithoutFormat;
@@ -1165,6 +1186,12 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->max_shader_patch_varyings =
       screen->info.props.limits.maxTessellationControlPerPatchOutputComponents / 4;
+   if (screen->emulate_stages) {
+      caps->max_gs_invocations = 32;
+      caps->max_geometry_output_vertices = 256;
+      caps->max_geometry_total_output_components = 1024;
+      caps->max_shader_patch_varyings = MIN2(MAX_VARYING, 30);
+   }
    /* need to reserve up to 60 of our varying components and 16 slots for streamout */
    caps->max_varyings =
       MIN2(screen->info.props.limits.maxVertexOutputComponents / 4 / 2, 16);
@@ -1951,6 +1978,7 @@ update_queue_props(struct zink_screen *screen)
          if (found_gfx)
             continue;
          screen->sparse_queue = screen->gfx_queue = i;
+         screen->gfx_compute = !!(props[i].queueFlags & VK_QUEUE_COMPUTE_BIT);
          screen->video_decode_queue = screen->gfx_queue = i;
          screen->max_queues = props[i].queueCount;
          screen->timestamp_valid_bits = props[i].timestampValidBits;
@@ -3632,6 +3660,8 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    glsl_type_singleton_init_or_ref();
    zink_debug = debug_get_option_zink_debug();
+   if (zink_debug & ZINK_DEBUG_NOGS)
+      zink_debug |= ZINK_DEBUG_EMUGS;
    if (zink_descriptor_mode == ZINK_DESCRIPTOR_MODE_AUTO)
       zink_descriptor_mode = debug_get_option_zink_descriptor_mode();
 
@@ -3814,6 +3844,31 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    check_hic_shader_read(screen);
 
+   if (zink_debug & ZINK_DEBUG_NOGS) {
+      screen->need_decompose_attrs = true;
+      screen->info.feats.features.geometryShader = VK_FALSE;
+      screen->info.feats.features.tessellationShader = VK_FALSE;
+      screen->info.feats.features.vertexPipelineStoresAndAtomics = VK_FALSE;
+      VkPhysicalDeviceLimits *limits = &screen->info.props.limits;
+      limits->maxGeometryShaderInvocations = 0;
+      limits->maxGeometryInputComponents = limits->maxGeometryOutputComponents = 0;
+      limits->maxGeometryOutputVertices = limits->maxGeometryTotalOutputComponents = 0;
+      limits->maxTessellationControlPerVertexInputComponents = 0;
+      limits->maxTessellationControlPerVertexOutputComponents = 0;
+      limits->maxTessellationControlPerPatchOutputComponents = 0;
+      limits->maxTessellationEvaluationInputComponents = 0;
+      limits->maxTessellationEvaluationOutputComponents = 0;
+   }
+   if ((zink_debug & ZINK_DEBUG_EMUGS) && (!screen->info.feats.features.geometryShader ||
+                                          !screen->info.feats.features.tessellationShader)) {
+      const VkPhysicalDeviceLimits *limits = &screen->info.props.limits;
+      screen->emulate_stages = screen->gfx_compute &&
+         limits->maxComputeWorkGroupInvocations >= 32 && limits->maxComputeWorkGroupSize[0] >= 32 &&
+         limits->maxPerStageDescriptorStorageBuffers >= 1 && limits->maxDescriptorSetStorageBuffers >= 1 &&
+         limits->maxStorageBufferRange >= (32u << 20);
+      if (screen->emulate_stages)
+         screen->info.have_EXT_shader_object = false;
+   }
    init_driver_workarounds(screen);
    disable_features(screen);
 

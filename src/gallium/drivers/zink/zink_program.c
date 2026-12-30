@@ -28,6 +28,8 @@
 #include "zink_descriptors.h"
 #include "zink_helpers.h"
 #include "zink_pipeline.h"
+#include "zink_preprocess.h"
+#include "zink_query.h"
 #include "zink_render_pass.h"
 #include "zink_resource.h"
 #include "zink_screen.h"
@@ -38,8 +40,12 @@
 #include "util/u_debug.h"
 #include "util/u_memory.h"
 #include "util/u_prim.h"
+#include "util/u_upload_mgr.h"
+#include "tessellator/p_tessellator.h"
+#include "vk_format.h"
 #include "nir_serialize.h"
 #include "nir.h"
+#include "nir_builder.h"
 #include "nir/nir_draw_helpers.h"
 
 /* for pipeline cache */
@@ -2284,6 +2290,97 @@ zink_bind_ms_state(struct pipe_context *pctx,
       ctx->vp_state.mesh_num_viewports = 1;
 }
 
+static bool
+identity_gs(nir_shader *s)
+{
+   const shader_info *info = &s->info;
+   if (info->gs.invocations != 1 || s->xfb_info || info->has_transform_feedback_varyings ||
+       info->outputs_written != VARYING_BIT_POS ||
+       info->inputs_read != VARYING_BIT_POS)
+      return false;
+
+   switch (info->gs.input_primitive) {
+   case MESA_PRIM_POINTS:
+      if (info->gs.output_primitive != MESA_PRIM_POINTS)
+         return false;
+      break;
+   case MESA_PRIM_LINES:
+      if (info->gs.output_primitive != MESA_PRIM_LINE_STRIP)
+         return false;
+      break;
+   case MESA_PRIM_TRIANGLES:
+      if (info->gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   unsigned emitted = 0;
+   bool stored = false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   if (nir_start_block(impl) != nir_impl_last_block(impl))
+      return false;
+   nir_foreach_instr(instr, nir_start_block(impl)) {
+      if (instr->type == nir_instr_type_deref ||
+          instr->type == nir_instr_type_load_const)
+         continue;
+      if (instr->type != nir_instr_type_intrinsic)
+         return false;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_per_vertex_input:
+         break;
+      case nir_intrinsic_store_output: {
+         nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(intr->src[0].ssa);
+         if (nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS ||
+             nir_intrinsic_write_mask(intr) != 0xf ||
+             !load || load->intrinsic != nir_intrinsic_load_per_vertex_input ||
+             nir_intrinsic_io_semantics(load).location != VARYING_SLOT_POS ||
+             !nir_src_is_const(load->src[0]) ||
+             nir_src_as_uint(load->src[0]) != emitted)
+            return false;
+         stored = true;
+         break;
+      }
+      case nir_intrinsic_emit_vertex:
+         if (!stored || nir_intrinsic_stream_id(intr))
+            return false;
+         emitted++;
+         stored = false;
+         break;
+      case nir_intrinsic_end_primitive:
+         if (emitted != info->gs.vertices_in)
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+   return emitted == info->gs.vertices_in;
+}
+
+static nir_shader *
+unroll_replay_loops(nir_shader *source)
+{
+   nir_shader *s = nir_shader_clone(NULL, source);
+   nir_shader_compiler_options options = *s->options;
+   options.max_unroll_iterations = 32;
+   s->options = &options;
+   for (unsigned round = 0; round < 4 && nir_opt_loop_unroll(s); round++) {
+      bool progress;
+      do {
+         progress = nir_opt_remove_phis(s);
+         progress |= nir_opt_copy_prop(s);
+         progress |= nir_opt_constant_folding(s);
+         progress |= nir_opt_dead_cf(s);
+         progress |= nir_opt_dce(s);
+      } while (progress);
+   }
+   s->options = source->options;
+   return s;
+}
+
 static void
 zink_bind_gs_state(struct pipe_context *pctx,
                    void *cso)
@@ -2293,6 +2390,789 @@ zink_bind_gs_state(struct pipe_context *pctx,
       return;
    bind_gfx_stage(ctx, MESA_SHADER_GEOMETRY, cso);
    bind_last_vertex_stage(ctx, MESA_SHADER_GEOMETRY, NULL);
+}
+
+static bool
+position_vs(nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   if (s->info.writes_memory || s->info.outputs_written != VARYING_BIT_POS ||
+       nir_start_block(impl) != nir_impl_last_block(impl))
+      return false;
+   bool found = false;
+   nir_foreach_instr(instr, nir_start_block(impl)) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_store_output)
+         continue;
+      nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(intr->src[0].ssa);
+      if (found || !load || load->intrinsic != nir_intrinsic_load_input ||
+          nir_intrinsic_base(load) || nir_intrinsic_component(load) ||
+          nir_intrinsic_write_mask(intr) != 0xf ||
+          nir_intrinsic_dest_type(load) != nir_type_float32)
+         return false;
+      found = true;
+   }
+   return found;
+}
+
+static bool
+remap_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output &&
+       intr->intrinsic != nir_intrinsic_load_input)
+      return false;
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location != VARYING_SLOT_PRIMITIVE_ID)
+      return false;
+   sem.location = *(unsigned *)data;
+   sem.no_varying = false;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   return true;
+}
+
+bool
+zink_lower_primitive_id(nir_shader *s, nir_variable_mode mode, unsigned slot)
+{
+   if (!nir_shader_intrinsics_pass(s, remap_primitive_id, nir_metadata_control_flow, &slot))
+      return false;
+   nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+   nir_recompute_io_bases(s, mode);
+   return true;
+}
+
+static nir_shader *
+create_strip_vs(nir_shader *gs, uint16_t *count, uint16_t **indices)
+{
+   const shader_info *info = &gs->info;
+   if (info->gs.invocations != 1 || !info->io_lowered ||
+       info->uses_bindless || info->num_images ||
+       info->inputs_read != VARYING_BIT_POS ||
+       (info->outputs_written & VARYING_BIT_VIEWPORT_MASK) ||
+       ((info->outputs_written & VARYING_BIT_PRIMITIVE_ID) &&
+        (info->outputs_written & BITFIELD64_BIT(VARYING_SLOT_VAR0))) ||
+       info->gs.vertices_in > 3)
+      return NULL;
+
+   nir_shader *s = nir_shader_clone(NULL, gs);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   if (nir_start_block(impl) != nir_impl_last_block(impl))
+      goto fail;
+   unsigned emitted = 0, stores = 0, inputs = 0;
+   nir_instr *outputs[256];
+   unsigned vertex[ARRAY_SIZE(outputs)];
+   unsigned index_count = 0;
+   uint16_t order[512];
+   bool ended = false;
+   nir_foreach_instr_safe(instr, nir_start_block(impl)) {
+      if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_load_const ||
+          instr->type == nir_instr_type_undef || instr->type == nir_instr_type_tex ||
+          instr->type == nir_instr_type_deref)
+         continue;
+      if (instr->type != nir_instr_type_intrinsic)
+         goto fail;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      nir_builder b = nir_builder_at(nir_before_instr(instr));
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_ssbo:
+      case nir_intrinsic_get_ssbo_size:
+         break;
+      case nir_intrinsic_load_per_vertex_input: {
+         if (!nir_src_is_const(intr->src[0]) ||
+             nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS)
+            goto fail;
+         unsigned idx = nir_src_as_uint(intr->src[0]);
+         if (idx >= info->gs.vertices_in)
+            goto fail;
+         inputs |= BITFIELD_BIT(idx);
+         nir_def_replace(&intr->def,
+                         nir_load_input(&b, intr->num_components, 32, nir_imm_int(&b, 0),
+                                        .base = idx,
+                                        .component = nir_intrinsic_component(intr),
+                                        .dest_type = nir_type_float32,
+                                        .io_semantics = { .location = VERT_ATTRIB_GENERIC0 + idx,
+                                                          .num_slots = 1 }));
+         break;
+      }
+      case nir_intrinsic_load_primitive_id:
+         nir_def_replace(&intr->def, nir_load_instance_id(&b));
+         break;
+      case nir_intrinsic_load_invocation_id:
+         nir_def_replace(&intr->def, nir_imm_int(&b, 0));
+         break;
+      case nir_intrinsic_store_output:
+         if (stores == ARRAY_SIZE(outputs) || nir_intrinsic_io_semantics(intr).gs_streams)
+            goto fail;
+         vertex[stores] = emitted;
+         outputs[stores++] = instr;
+         break;
+      case nir_intrinsic_emit_vertex:
+         if (emitted == ARRAY_SIZE(order) / 2 || nir_intrinsic_stream_id(intr))
+            goto fail;
+         if (ended && emitted && info->gs.output_primitive != MESA_PRIM_POINTS)
+            order[index_count++] = UINT16_MAX;
+         ended = false;
+         order[index_count++] = emitted++;
+         nir_instr_remove(instr);
+         break;
+      case nir_intrinsic_end_primitive:
+         ended = true;
+         nir_instr_remove(instr);
+         break;
+      default:
+         goto fail;
+      }
+   }
+   if (!emitted || emitted > info->gs.vertices_out ||
+       inputs != BITFIELD_MASK(info->gs.vertices_in))
+      goto fail;
+
+   s->info.stage = MESA_SHADER_VERTEX;
+   memset(&s->info.gs, 0, sizeof(s->info.gs));
+   s->num_inputs = info->gs.vertices_in;
+   for (unsigned i = 0; i < stores; i++) {
+      nir_builder b = nir_builder_at(nir_before_instr(outputs[i]));
+      nir_push_if(&b, nir_ieq_imm(&b, nir_load_vertex_id(&b), vertex[i]));
+      nir_builder_instr_insert(&b, nir_instr_clone(s, outputs[i]));
+      nir_pop_if(&b, NULL);
+      nir_instr_remove(outputs[i]);
+   }
+   nir_progress(true, impl, nir_metadata_none);
+   if ((info->outputs_written & VARYING_BIT_PRIMITIVE_ID) &&
+       !zink_lower_primitive_id(s, nir_var_shader_out, VARYING_SLOT_VAR0))
+      goto fail;
+   nir_shader_gather_info(s, impl);
+   nir_validate_shader(s, "geometry strip as vertex shader");
+   if (index_count != emitted) {
+      *indices = ralloc_memdup(s, order, index_count * sizeof(*order));
+      if (!*indices)
+         goto fail;
+   }
+   *count = index_count;
+   return s;
+fail:
+   ralloc_free(s);
+   return NULL;
+}
+
+struct zink_replay_elements {
+   struct zink_replay_elements *next;
+   struct zink_vertex_elements_state elements;
+};
+
+static void *
+cache_replay_elements(struct zink_context *ctx, struct zink_vertex_elements_state *state)
+{
+   state->hw_state.id = 0;
+   for (struct zink_replay_elements *e = ctx->replay_elements; e; e = e->next) {
+      state->hw_state.id = e->elements.hw_state.id;
+      if (!memcmp(state, &e->elements, sizeof(*state)))
+         return &e->elements;
+   }
+   struct zink_replay_elements *e = ralloc(ctx, struct zink_replay_elements);
+   if (!e)
+      return NULL;
+   e->elements = *state;
+   e->elements.hw_state.id = ++ctx->vertex_element_state_counter;
+   e->next = ctx->replay_elements;
+   ctx->replay_elements = e;
+   return &e->elements;
+}
+
+static void *
+replay_elements(struct pipe_context *pctx, unsigned n, bool domain, bool strip)
+{
+   struct zink_context *ctx = zink_context(pctx);
+   struct zink_screen *screen = zink_screen(pctx->screen);
+   struct zink_vertex_elements_state *saved = ctx->element_state;
+   struct pipe_vertex_element elems[PIPE_MAX_ATTRIBS] = {0};
+   if (n + domain > MIN2(PIPE_MAX_ATTRIBS, screen->info.props.limits.maxVertexInputAttributes))
+      return NULL;
+   if (domain) {
+      elems[0].src_format = PIPE_FORMAT_R32G32B32_FLOAT;
+      elems[0].src_stride = 3 * sizeof(float);
+   }
+   if (n) {
+      if (!screen->info.have_EXT_vertex_attribute_divisor || !saved ||
+          saved->hw_state.num_attribs != 1 || saved->hw_state.binding_map[0] ||
+          saved->bindings[0].inputRate != VK_VERTEX_INPUT_RATE_VERTEX)
+         return NULL;
+      bool dyn = screen->info.have_EXT_vertex_input_dynamic_state;
+      unsigned stride = dyn ? saved->hw_state.dynbindings[0].stride :
+                              saved->hw_state.b.strides[0];
+      unsigned offset = dyn ? saved->hw_state.dynattribs[0].offset :
+                              saved->hw_state.attribs[0].offset;
+      VkFormat format = dyn ? saved->hw_state.dynattribs[0].format :
+                              saved->hw_state.attribs[0].format;
+      enum pipe_format pf = vk_format_to_pipe_format(format);
+      unsigned step = strip ? stride : stride * n;
+      if (!stride || pf == PIPE_FORMAT_NONE || pf > UINT8_MAX ||
+          step > screen->info.props.limits.maxVertexInputBindingStride ||
+          offset + (n - 1) * stride > screen->info.props.limits.maxVertexInputAttributeOffset)
+         return NULL;
+      for (unsigned i = 0; i < n; i++) {
+         elems[i + domain].src_format = pf;
+         elems[i + domain].src_stride = step;
+         elems[i + domain].src_offset = offset + i * stride;
+         elems[i + domain].vertex_buffer_index = domain;
+         elems[i + domain].instance_divisor = 1;
+      }
+   }
+   void *tmp = pctx->create_vertex_elements_state(pctx, n + domain, elems);
+   if (!tmp)
+      return NULL;
+   void *elements = cache_replay_elements(ctx, tmp);
+   pctx->delete_vertex_elements_state(pctx, tmp);
+   return elements;
+}
+
+void *
+zink_empty_replay_elements(struct pipe_context *pctx)
+{
+   return replay_elements(pctx, 0, false, false);
+}
+
+void
+bind_replay_resources(struct pipe_context *pctx, struct zink_shader *shader,
+                      struct replay_bindings *saved, mesa_shader_stage dst)
+{
+   struct zink_context *ctx = zink_context(pctx);
+   mesa_shader_stage src = shader->info.stage;
+   saved->stage = dst;
+   saved->num_images = ctx->di.num_images[dst];
+   saved->image_slots = shader->info.num_images ?
+      MAX2(saved->num_images, ctx->di.num_images[src]) : 0;
+   if (saved->image_slots) {
+      struct pipe_image_view views[ZINK_MAX_SHADER_IMAGES];
+      for (unsigned i = 0; i < saved->image_slots; i++) {
+         saved->images[i] = ctx->image_views[dst][i].base;
+         views[i] = ctx->image_views[src][i].base;
+      }
+      pctx->set_shader_images(pctx, dst, 0, ctx->di.num_images[src],
+                              saved->image_slots - ctx->di.num_images[src], views);
+   }
+   saved->num_ubos = ctx->di.num_ubos[dst];
+   saved->num_ssbos = ctx->di.num_ssbos[dst];
+   saved->num_views = ctx->di.num_sampler_views[dst];
+   saved->num_samplers = ctx->di.num_samplers[dst];
+   saved->writable = ctx->writable_ssbos[dst];
+   saved->ubo_slots = shader->info.num_ubos ? MAX2(ctx->di.num_ubos[src], saved->num_ubos) : 0;
+   saved->ssbo_slots = shader->info.num_ssbos ? MAX2(ctx->di.num_ssbos[src], saved->num_ssbos) : 0;
+   saved->texture_slots = shader->info.num_textures ?
+      MAX2(MAX2(ctx->di.num_sampler_views[src], ctx->di.num_samplers[src]),
+           MAX2(saved->num_views, saved->num_samplers)) : 0;
+   for (unsigned i = 0; i < saved->ubo_slots; i++) {
+      saved->ubos[i] = ctx->ubos[dst][i];
+      struct pipe_constant_buffer *cb = &ctx->ubos[src][i];
+      pctx->set_constant_buffer(pctx, dst, i, cb->buffer ? cb : NULL);
+   }
+   if (saved->ssbo_slots) {
+      memcpy(saved->ssbos, ctx->ssbos[dst], sizeof(saved->ssbos));
+      pctx->set_shader_buffers(pctx, dst, 0, saved->ssbo_slots, ctx->ssbos[src],
+                               ctx->writable_ssbos[src]);
+   }
+   if (saved->texture_slots) {
+      for (unsigned i = 0; i < saved->texture_slots; i++) {
+         saved->views[i] = NULL;
+         pipe_sampler_view_reference(&saved->views[i], ctx->sampler_views[dst][i]);
+         saved->samplers[i] = ctx->sampler_states[dst][i];
+      }
+      pctx->set_sampler_views(pctx, dst, 0, ctx->di.num_sampler_views[src],
+                              saved->texture_slots - ctx->di.num_sampler_views[src],
+                              ctx->sampler_views[src]);
+      pctx->bind_sampler_states(pctx, dst, 0, ctx->di.num_samplers[src],
+                                (void **)ctx->sampler_states[src]);
+   }
+}
+
+void
+restore_replay_resources(struct pipe_context *pctx, struct replay_bindings *saved)
+{
+   struct zink_context *ctx = zink_context(pctx);
+   mesa_shader_stage dst = saved->stage;
+   if (saved->image_slots)
+      pctx->set_shader_images(pctx, dst, 0, saved->num_images,
+                              saved->image_slots - saved->num_images, saved->images);
+   for (unsigned i = 0; i < saved->ubo_slots; i++)
+      pctx->set_constant_buffer(pctx, dst, i, saved->ubos[i].buffer ? &saved->ubos[i] : NULL);
+   if (saved->ssbo_slots)
+      pctx->set_shader_buffers(pctx, dst, 0, saved->ssbo_slots, saved->ssbos, saved->writable);
+   if (saved->texture_slots) {
+      pctx->set_sampler_views(pctx, dst, 0, saved->num_views,
+                              saved->texture_slots - saved->num_views, saved->views);
+      pctx->bind_sampler_states(pctx, dst, 0, saved->texture_slots, saved->samplers);
+      for (unsigned i = 0; i < saved->texture_slots; i++)
+         pipe_sampler_view_reference(&saved->views[i], NULL);
+      ctx->di.num_samplers[dst] = saved->num_samplers;
+   }
+   ctx->di.num_ubos[dst] = saved->num_ubos;
+   ctx->di.num_ssbos[dst] = saved->num_ssbos;
+}
+
+static bool
+alternate_strip_vertices(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input || nir_intrinsic_base(intr) > 1)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   unsigned other = 1 - nir_intrinsic_base(intr);
+   nir_def *alternate = nir_load_input(b, intr->num_components, 32, nir_imm_int(b, 0),
+                                       .base = other,
+                                       .component = nir_intrinsic_component(intr),
+                                       .dest_type = nir_type_float32,
+                                       .io_semantics = { .location = VERT_ATTRIB_GENERIC0 + other,
+                                                         .num_slots = 1 });
+   nir_def *odd = nir_test_mask(b, nir_load_instance_id(b), 1);
+   nir_def *value = nir_bcsel(b, odd, alternate, &intr->def);
+   nir_def_rewrite_uses_after(&intr->def, value);
+   return true;
+}
+
+static bool
+draw_strip(struct pipe_context *pctx, const struct pipe_draw_info *info,
+           const struct pipe_draw_start_count_bias *draw,
+           const struct pipe_vertex_buffer *buffers, unsigned num_buffers,
+           bool unowned)
+{
+   struct zink_context *ctx = zink_context(pctx);
+   struct zink_shader *gs = ctx->gfx_stages[MESA_SHADER_GEOMETRY];
+   struct zink_shader *vs = ctx->gfx_stages[MESA_SHADER_VERTEX];
+   struct zink_vertex_elements_state *saved = ctx->element_state;
+   if (!gs->non_fs.replay_vs || !vs->non_fs.position_vs ||
+       info->index_size || draw->start || info->instance_count != 1 ||
+       (unowned ? num_buffers : ctx->vertex_buffers_count) != 1 ||
+       ((gs->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)) &&
+        !pctx->screen->caps.vs_layer_viewport))
+      return false;
+
+   unsigned n = gs->info.gs.vertices_in;
+   bool input_strip = info->mode == MESA_PRIM_TRIANGLE_STRIP ||
+                      info->mode == MESA_PRIM_LINE_STRIP;
+   void *elements = replay_elements(pctx, n, false, input_strip);
+   if (!elements)
+      return false;
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = nir_shader_clone(NULL, gs->non_fs.replay_vs),
+   };
+   if (info->mode == MESA_PRIM_TRIANGLE_STRIP) {
+      nir_shader_intrinsics_pass(state.ir.nir, alternate_strip_vertices,
+                                 nir_metadata_control_flow, NULL);
+      nir_shader_gather_info(state.ir.nir, nir_shader_get_entrypoint(state.ir.nir));
+   }
+   void *strip = pctx->create_vs_state(pctx, &state);
+   if (!strip)
+      return false;
+   struct zink_shader *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
+   void *fragment = NULL;
+   if (fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID)) {
+      if (fs->fs.primitive_id_fs && !(fs->info.inputs_read & BITFIELD64_BIT(VARYING_SLOT_VAR0)) &&
+          (gs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID)) {
+         state.ir.nir = nir_shader_clone(NULL, fs->fs.primitive_id_fs);
+         if (zink_lower_primitive_id(state.ir.nir, nir_var_shader_in, VARYING_SLOT_VAR0))
+            fragment = pctx->create_fs_state(pctx, &state);
+         else
+            ralloc_free(state.ir.nir);
+      }
+      if (!fragment) {
+         pctx->delete_vs_state(pctx, strip);
+         return false;
+      }
+   }
+   struct pipe_draw_info replay = {
+      .mode = gs->info.gs.output_primitive,
+      .instance_count = u_prims_for_vertices(info->mode, draw->count),
+   };
+   if (gs->non_fs.strip_indices) {
+      replay.index_size = 2;
+      unsigned bytes = replay.index_size * gs->non_fs.replay_count;
+      replay.index.resource = pipe_buffer_create(pctx->screen, PIPE_BIND_INDEX_BUFFER,
+                                                 PIPE_USAGE_DEFAULT, bytes);
+      if (!replay.index.resource) {
+         if (fragment)
+            pctx->delete_fs_state(pctx, fragment);
+         pctx->delete_vs_state(pctx, strip);
+         return false;
+      }
+      pipe_buffer_write_nooverlap(pctx, replay.index.resource, 0, bytes, gs->non_fs.strip_indices);
+      replay.primitive_restart = true;
+      replay.restart_index = UINT16_MAX;
+   }
+   struct pipe_draw_start_count_bias range = { .count = gs->non_fs.replay_count };
+   if (fragment)
+      pctx->bind_fs_state(pctx, fragment);
+   zink_bind_gs_state(pctx, NULL);
+   zink_bind_vs_state(pctx, strip);
+   struct replay_bindings bindings;
+   bind_replay_resources(pctx, gs, &bindings, MESA_SHADER_VERTEX);
+   pctx->bind_vertex_elements_state(pctx, elements);
+   zink_reference_replay_draw(ctx, &replay, NULL, unowned ? buffers : ctx->vertex_buffers,
+                              unowned ? num_buffers : ctx->vertex_buffers_count);
+   unsigned idx = ctx->pipeline_changed[ZINK_PIPELINE_GFX];
+   if (unowned)
+      ctx->native_draw_buffers[idx](pctx, &replay, buffers, num_buffers, &range, 1);
+   else
+      ctx->native_draw[idx](pctx, &replay, 0, NULL, &range, 1);
+   if (replay.index_size) {
+      ctx->index_buffer = NULL;
+      pipe_resource_reference(&replay.index.resource, NULL);
+   }
+   pctx->bind_vertex_elements_state(pctx, saved);
+   restore_replay_resources(pctx, &bindings);
+   zink_bind_vs_state(pctx, vs);
+   zink_bind_gs_state(pctx, gs);
+   if (fragment) {
+      pctx->bind_fs_state(pctx, fs);
+      pctx->delete_fs_state(pctx, fragment);
+   }
+   pctx->delete_vs_state(pctx, strip);
+   return true;
+}
+
+static bool
+replace_domain_coord(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic == nir_intrinsic_load_per_vertex_input) {
+      if (!nir_src_is_const(intr->src[0]) ||
+          nir_src_as_uint(intr->src[0]) >= PIPE_MAX_ATTRIBS - 1 ||
+          nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS) {
+         *(unsigned *)data = UINT_MAX;
+         return false;
+      }
+      unsigned index = nir_src_as_uint(intr->src[0]) + 1;
+      *(unsigned *)data |= BITFIELD_BIT(index - 1);
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def,
+                      nir_load_input(b, intr->num_components, 32, nir_imm_int(b, 0),
+                                     .base = index,
+                                     .component = nir_intrinsic_component(intr),
+                                     .dest_type = nir_type_float32,
+                                     .io_semantics = { .location = VERT_ATTRIB_GENERIC0 + index,
+                                                       .num_slots = 1 }));
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_load_primitive_id) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def, nir_load_instance_id(b));
+      return true;
+   }
+   if (intr->intrinsic != nir_intrinsic_load_tess_coord)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_load_input(b, 3, 32, nir_imm_int(b, 0),
+                                  .dest_type = nir_type_float32,
+                                  .io_semantics = { .location = VERT_ATTRIB_GENERIC0,
+                                                    .num_slots = 1 }));
+   return true;
+}
+
+static nir_shader *
+create_domain_vs(nir_shader *tes)
+{
+   const shader_info *info = &tes->info;
+   if (!info->io_lowered ||
+       (info->inputs_read & ~VARYING_BIT_POS) || info->patch_inputs_read || info->writes_memory ||
+       info->num_images || info->uses_bindless ||
+       BITSET_COUNT(info->system_values_read) !=
+          1 + !!BITSET_TEST(info->system_values_read, SYSTEM_VALUE_PRIMITIVE_ID) ||
+       !BITSET_TEST(info->system_values_read, SYSTEM_VALUE_TESS_COORD))
+      return NULL;
+
+   nir_shader *vs = nir_shader_clone(NULL, tes);
+   vs->info.stage = MESA_SHADER_VERTEX;
+   memset(&vs->info.tess, 0, sizeof(vs->info.tess));
+   unsigned inputs = 0;
+   nir_shader_intrinsics_pass(vs, replace_domain_coord,
+                              nir_metadata_control_flow, &inputs);
+   if (inputs == UINT_MAX || inputs != BITFIELD_MASK(util_bitcount(inputs))) {
+      ralloc_free(vs);
+      return NULL;
+   }
+   vs->num_inputs = 1 + util_bitcount(inputs);
+   nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
+   nir_validate_shader(vs, "domain evaluation as vertex shader");
+   return vs;
+}
+
+static struct pipe_tessellation_factors *
+constant_levels(nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   if (s->info.writes_memory || nir_start_block(impl) != nir_impl_last_block(impl))
+      return NULL;
+   struct pipe_tessellation_factors levels = {0};
+   unsigned mask = 0;
+   nir_foreach_instr(instr, nir_start_block(impl)) {
+      if (instr->type == nir_instr_type_load_const)
+         continue;
+      if (instr->type != nir_instr_type_intrinsic)
+         return NULL;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_store_output ||
+          !nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]) ||
+          nir_src_as_uint(intr->src[1]) != 0)
+         return NULL;
+      unsigned loc = nir_intrinsic_io_semantics(intr).location;
+      u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
+         unsigned comp = nir_intrinsic_component(intr) + i;
+         float value = nir_src_comp_as_float(intr->src[0], i);
+         if (loc == VARYING_SLOT_TESS_LEVEL_OUTER && comp < 4) {
+            levels.outer_tf[comp] = value;
+            mask |= BITFIELD_BIT(comp);
+         } else if (loc == VARYING_SLOT_TESS_LEVEL_INNER && comp < 2) {
+            levels.inner_tf[comp] = value;
+            mask |= BITFIELD_BIT(4 + comp);
+         } else {
+            return NULL;
+         }
+      }
+   }
+   unsigned required = s->info.tess._primitive_mode == TESS_PRIMITIVE_QUADS ? 0x3f :
+                       s->info.tess._primitive_mode == TESS_PRIMITIVE_TRIANGLES ? 0x17 : 3;
+   if ((mask & required) != required)
+      return NULL;
+   struct pipe_tessellation_factors *result = ralloc(NULL, struct pipe_tessellation_factors);
+   if (result)
+      *result = levels;
+   return result;
+}
+
+static bool
+draw_domain(struct pipe_context *pctx, const struct pipe_draw_info *info,
+            const struct pipe_draw_start_count_bias *draw,
+            const struct pipe_vertex_buffer *buffers, unsigned num_buffers, bool unowned)
+{
+   struct zink_context *ctx = zink_context(pctx);
+   struct zink_shader *tes = ctx->gfx_stages[MESA_SHADER_TESS_EVAL];
+   struct zink_shader *tcs = ctx->gfx_stages[MESA_SHADER_TESS_CTRL];
+   struct zink_shader *vs = ctx->gfx_stages[MESA_SHADER_VERTEX];
+   struct zink_shader *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
+   unsigned patch = ctx->gfx_pipeline_state.dyn_state2.vertices_per_patch;
+   if (!tes || !tes->non_fs.replay_vs || !vs || vs->info.writes_memory ||
+       (fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID)) ||
+       (tcs && (!tcs->non_fs.fixed_levels ||
+                tcs->info.tess._primitive_mode != tes->info.tess._primitive_mode)) ||
+       ctx->gfx_stages[MESA_SHADER_GEOMETRY] ||
+       ctx->vertices_query || info->primitive_restart || !patch || !ctx->element_state ||
+       info->instance_count != 1)
+      return false;
+
+   unsigned n = tes->non_fs.replay_vs->num_inputs - 1;
+   if (n && (n != patch || tcs || !vs->non_fs.position_vs || info->index_size || draw->start))
+      return false;
+   if ((unowned ? num_buffers : ctx->vertex_buffers_count) != !!n ||
+       ctx->element_state->hw_state.num_bindings != !!n)
+      return false;
+   void *elements = replay_elements(pctx, n, true, false);
+   if (!elements)
+      return false;
+   unsigned patches = draw->count / patch;
+   if (!patches)
+      return true;
+
+   const shader_info *si = &tes->info;
+   enum mesa_prim mode = u_tess_prim_from_shader(si->tess._primitive_mode);
+   enum pipe_tess_spacing spacing =
+      si->tess.spacing == TESS_SPACING_FRACTIONAL_ODD ? PIPE_TESS_SPACING_FRACTIONAL_ODD :
+      si->tess.spacing == TESS_SPACING_FRACTIONAL_EVEN ? PIPE_TESS_SPACING_FRACTIONAL_EVEN :
+                                                        PIPE_TESS_SPACING_EQUAL;
+   struct pipe_tessellator *tess = p_tess_init(mode, spacing, si->tess.ccw,
+                                               si->tess.point_mode);
+   if (!tess)
+      return false;
+   struct pipe_tessellation_factors levels = {0};
+   memcpy(levels.outer_tf, ctx->default_outer_level, sizeof(levels.outer_tf));
+   memcpy(levels.inner_tf, ctx->default_inner_level, sizeof(levels.inner_tf));
+   struct pipe_tessellator_data data;
+   p_tessellate(tess, tcs ? tcs->non_fs.fixed_levels : &levels, &data);
+   if (!data.num_indices) {
+      p_tess_destroy(tess);
+      return true;
+   }
+
+   struct pipe_vertex_buffer vb = {0};
+   float (*coords)[3];
+   u_upload_alloc_ref(pctx->stream_uploader, 0, data.num_indices * sizeof(*coords),
+                      16, &vb.buffer_offset, &vb.buffer.resource, (void **)&coords);
+   if (!coords) {
+      p_tess_destroy(tess);
+      return false;
+   }
+   for (unsigned i = 0; i < data.num_indices; i++) {
+      unsigned idx = data.indices[i];
+      float u = data.domain_points_u[idx], v = data.domain_points_v[idx];
+      coords[i][0] = u;
+      coords[i][1] = v;
+      coords[i][2] = mode == MESA_PRIM_TRIANGLES ? 1.0f - u - v : 0.0f;
+   }
+   u_upload_unmap(pctx->stream_uploader);
+   p_tess_destroy(tess);
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = nir_shader_clone(NULL, tes->non_fs.replay_vs),
+   };
+   void *domain = pctx->create_vs_state(pctx, &state);
+   if (!domain) {
+      pipe_resource_reference(&vb.buffer.resource, NULL);
+      return false;
+   }
+
+   struct pipe_draw_info replay = {
+      .mode = update_rast_prim(tes),
+      .instance_count = patches,
+   };
+   struct pipe_draw_start_count_bias range = { .count = data.num_indices };
+   void *saved = ctx->element_state;
+   struct pipe_vertex_buffer vbs[2] = { vb };
+   if (n)
+      vbs[1] = unowned ? buffers[0] : ctx->vertex_buffers[0];
+   bool restore_unowned = unowned || ctx->vertex_buffers_unowned;
+   if (tcs)
+      pctx->bind_tcs_state(pctx, NULL);
+   pctx->bind_tes_state(pctx, NULL);
+   pctx->bind_vs_state(pctx, domain);
+   struct replay_bindings bindings;
+   bind_replay_resources(pctx, tes, &bindings, MESA_SHADER_VERTEX);
+   pctx->bind_vertex_elements_state(pctx, elements);
+   pctx->set_vertex_buffers(pctx, 1 + !!n, vbs);
+   zink_reference_replay_draw(ctx, &replay, NULL, vbs, 1 + !!n);
+   pctx->draw_vbo(pctx, &replay, 0, NULL, &range, 1);
+   pctx->bind_vertex_elements_state(pctx, saved);
+   if (restore_unowned)
+      zink_set_vertex_buffers_unowned(ctx, !!n, vbs + 1);
+   else
+      pctx->set_vertex_buffers(pctx, !!n, vbs + 1);
+   restore_replay_resources(pctx, &bindings);
+   pctx->bind_vs_state(pctx, vs);
+   if (tcs)
+      pctx->bind_tcs_state(pctx, tcs);
+   pctx->bind_tes_state(pctx, tes);
+   pctx->delete_vs_state(pctx, domain);
+   pipe_resource_reference(&vb.buffer.resource, NULL);
+   return true;
+}
+
+static void
+emulate_draw(struct pipe_context *pctx, const struct pipe_draw_info *info,
+             unsigned drawid, const struct pipe_draw_indirect_info *indirect,
+             const struct pipe_draw_start_count_bias *draws, unsigned count,
+             const struct pipe_vertex_buffer *buffers, unsigned num_buffers,
+             bool unowned)
+{
+   struct zink_context *ctx = zink_context(pctx);
+   struct zink_shader *gs = ctx->gfx_stages[MESA_SHADER_GEOMETRY];
+   struct zink_shader *vs = ctx->gfx_stages[MESA_SHADER_VERTEX];
+   bool queries = zink_has_pipeline_statistics(ctx);
+   if (!queries && info->mode == MESA_PRIM_PATCHES && !indirect && count == 1 &&
+       draw_domain(pctx, info, draws, buffers, num_buffers, unowned)) {
+      fprintf(stderr, "zink: emugs: CPU domain + VS\n");
+      return;
+   }
+   bool eligible = !queries && gs && vs &&
+                   vs->info.outputs_written == VARYING_BIT_POS &&
+                   !ctx->gfx_stages[MESA_SHADER_TESS_EVAL] &&
+                   !ctx->vertices_query &&
+                   (info->mode == gs->info.gs.input_primitive ||
+                    (info->mode == MESA_PRIM_TRIANGLE_STRIP &&
+                     gs->info.gs.input_primitive == MESA_PRIM_TRIANGLES) ||
+                    (info->mode == MESA_PRIM_LINE_STRIP &&
+                     gs->info.gs.input_primitive == MESA_PRIM_LINES));
+   bool skip = eligible && gs->non_fs.identity_gs;
+   if (eligible && !skip && !indirect && count == 1 &&
+       draw_strip(pctx, info, draws, buffers, num_buffers, unowned)) {
+      fprintf(stderr, "zink: emugs: instanced strip\n");
+      return;
+   }
+   if (skip)
+      zink_bind_gs_state(pctx, NULL);
+
+   struct zink_emulated_stats stats = {0};
+   if (queries) {
+      if (ctx->render_condition_active) {
+         union pipe_query_result result = {0};
+         if (pctx->get_query_result(pctx, (struct pipe_query *)ctx->render_condition.query,
+                                    true, &result) &&
+             !!result.u64 == ctx->render_condition.inverted)
+            return;
+      }
+      zink_begin_emulated_stats(ctx, &stats);
+      ctx->emulated_counts = stats.counts;
+   }
+   bool processed = !skip && zink_preprocess_draw(ctx, info, drawid, indirect,
+                                                  draws, count, buffers, num_buffers, unowned);
+   if (queries) {
+      ctx->emulated_counts = NULL;
+      zink_end_emulated_stats(ctx, &stats);
+   }
+   if (processed) {
+      fprintf(stderr, "zink: emugs: compute\n");
+      return;
+   }
+   if (!skip && ((zink_debug & ZINK_DEBUG_NOGS) || zink_screen(pctx->screen)->emulate_stages)) {
+      fprintf(stderr, "zink: emugs: unsupported draw\n");
+      return;
+   }
+
+   if (skip) {
+      zink_reference_replay_draw(ctx, info, indirect, unowned ? buffers : ctx->vertex_buffers,
+                                 unowned ? num_buffers : ctx->vertex_buffers_count);
+      fprintf(stderr, "zink: emugs: identity GS\n");
+   } else
+      fprintf(stderr, "zink: emugs: native fallback (mode=%u, indexed=%u, VS=%u, GS=%u, TES=%u)\n",
+              info->mode, !!info->index_size, vs && vs->non_fs.position_vs,
+              gs && (gs->non_fs.identity_gs || gs->non_fs.replay_vs),
+              !!ctx->gfx_stages[MESA_SHADER_TESS_EVAL]);
+   unsigned idx = ctx->pipeline_changed[ZINK_PIPELINE_GFX];
+   if (unowned)
+      ctx->native_draw_buffers[idx](pctx, info, buffers, num_buffers, draws, count);
+   else
+      ctx->native_draw[idx](pctx, info, drawid, indirect, draws, count);
+   if (skip)
+      zink_bind_gs_state(pctx, gs);
+}
+
+static void
+emulate_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+            unsigned drawid, const struct pipe_draw_indirect_info *indirect,
+            const struct pipe_draw_start_count_bias *draws, unsigned count)
+{
+   emulate_draw(pctx, info, drawid, indirect, draws, count, NULL, 0, false);
+}
+
+static void
+emulate_buffers(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                const struct pipe_vertex_buffer *buffers, unsigned num_buffers,
+                const struct pipe_draw_start_count_bias *draws, unsigned count)
+{
+   emulate_draw(pctx, info, 0, NULL, draws, count, buffers, num_buffers, true);
+}
+
+static void
+select_emulation(struct pipe_context *pctx)
+{
+   struct zink_context *ctx = zink_context(pctx);
+   bool active = ctx->gfx_stages[MESA_SHADER_GEOMETRY] ||
+                 ctx->gfx_stages[MESA_SHADER_TESS_EVAL];
+   if (!ctx->native_draw[0]) {
+      memcpy(ctx->native_draw, ctx->draw_vbo, sizeof(ctx->draw_vbo));
+      memcpy(ctx->native_draw_buffers, ctx->draw_vbo_buffers, sizeof(ctx->draw_vbo_buffers));
+   }
+   for (unsigned i = 0; i < 2; i++) {
+      ctx->draw_vbo[i] = active ? emulate_vbo : ctx->native_draw[i];
+      ctx->draw_vbo_buffers[i] = active ? emulate_buffers : ctx->native_draw_buffers[i];
+   }
+   zink_select_draw_vbo(ctx);
+}
+
+static void
+bind_emulated_gs(struct pipe_context *pctx, void *cso)
+{
+   zink_bind_gs_state(pctx, cso);
+   select_emulation(pctx);
 }
 
 static void
@@ -2312,6 +3192,13 @@ zink_bind_tes_state(struct pipe_context *pctx,
    struct zink_shader *prev_shader = ctx->gfx_stages[MESA_SHADER_TESS_EVAL];
    bind_gfx_stage(ctx, MESA_SHADER_TESS_EVAL, cso);
    bind_last_vertex_stage(ctx, MESA_SHADER_TESS_EVAL, prev_shader);
+}
+
+static void
+bind_emulated_tes(struct pipe_context *pctx, void *cso)
+{
+   zink_bind_tes_state(pctx, cso);
+   select_emulation(pctx);
 }
 
 static void *
@@ -2526,6 +3413,9 @@ zink_link_gfx_shader(struct pipe_context *pctx, void **shaders)
    struct zink_shader **zshaders = (struct zink_shader **)shaders;
    if (shaders[MESA_SHADER_COMPUTE])
       return;
+   if ((zink_debug & ZINK_DEBUG_EMUGS) &&
+       (shaders[MESA_SHADER_GEOMETRY] || shaders[MESA_SHADER_TESS_EVAL]))
+      return;
    /* explicitly block sample shading: this needs full pipelines always */
    if (zshaders[MESA_SHADER_FRAGMENT] && zshaders[MESA_SHADER_FRAGMENT]->info.fs.uses_sample_shading)
       return;
@@ -2613,7 +3503,12 @@ gfx_shader_init_job(void *data, void *gdata, int thread_index)
 
    zink_shader_init(screen, zs);
 
-   if (zink_debug & ZINK_DEBUG_NOPC) {
+   if ((zink_debug & ZINK_DEBUG_NOPC) ||
+       ((zink_debug & ZINK_DEBUG_EMUGS) &&
+        (zs->info.stage == MESA_SHADER_GEOMETRY ||
+         zs->info.stage == MESA_SHADER_TESS_CTRL ||
+         zs->info.stage == MESA_SHADER_TESS_EVAL ||
+         (zs->info.stage == MESA_SHADER_FRAGMENT && zs->fs.primitive_id_fs)))) {
       ralloc_free(zs->nir);
       zs->nir = NULL;
       return;
@@ -2642,7 +3537,59 @@ zink_create_gfx_shader_state(struct pipe_context *pctx, const struct pipe_shader
    if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output)
       zink_descriptor_util_init_fbfetch(zink_context(pctx));
 
+   bool identity = false, position = false;
+   uint16_t replay_count = 0;
+   uint16_t *indices = NULL;
+   nir_shader *replay = NULL;
+   nir_shader *primitive_id_fs = NULL;
+   nir_shader *preprocess = NULL;
+   struct pipe_tessellation_factors *levels = NULL;
+   if (zink_debug & ZINK_DEBUG_EMUGS) {
+      if (nir->info.stage < MESA_SHADER_FRAGMENT && nir->info.io_lowered)
+         preprocess = nir_shader_clone(NULL, nir);
+      if (nir->info.stage == MESA_SHADER_GEOMETRY) {
+         nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+         nir_shader *gs = nir_start_block(impl) == nir_impl_last_block(impl) ?
+                          nir : unroll_replay_loops(nir);
+         identity = identity_gs(gs);
+         if (!identity)
+            replay = create_strip_vs(gs, &replay_count, &indices);
+         if (gs != nir)
+            ralloc_free(gs);
+      } else if (nir->info.stage == MESA_SHADER_VERTEX)
+         position = position_vs(nir);
+      else if (nir->info.stage == MESA_SHADER_TESS_EVAL)
+         replay = create_domain_vs(nir);
+      else if (nir->info.stage == MESA_SHADER_TESS_CTRL)
+         levels = constant_levels(nir);
+      else if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+               (nir->info.inputs_read & VARYING_BIT_PRIMITIVE_ID)) {
+         primitive_id_fs = nir_shader_clone(NULL, nir);
+      }
+   }
    struct zink_shader *zs = zink_shader_create(zink_screen(pctx->screen), nir);
+   if (preprocess) {
+      ralloc_steal(zs, preprocess);
+      zs->non_fs.preprocess = preprocess;
+   }
+   if (primitive_id_fs) {
+      ralloc_steal(zs, primitive_id_fs);
+      zs->fs.primitive_id_fs = primitive_id_fs;
+   }
+   if (levels) {
+      ralloc_steal(zs, levels);
+      zs->non_fs.fixed_levels = levels;
+   }
+   if (replay) {
+      ralloc_steal(zs, replay);
+      zs->non_fs.replay_vs = replay;
+      zs->non_fs.replay_count = replay_count;
+      zs->non_fs.strip_indices = indices;
+   }
+   if (position)
+      zs->non_fs.position_vs = true;
+   if (identity)
+      zs->non_fs.identity_gs = true;
    if (zink_debug & ZINK_DEBUG_NOBGC)
       gfx_shader_init_job(zs, screen, 0);
    else
@@ -2679,7 +3626,7 @@ zink_program_init(struct zink_context *ctx)
    ctx->base.delete_fs_state = zink_delete_cached_shader_state;
 
    ctx->base.create_gs_state = zink_create_cached_shader_state;
-   ctx->base.bind_gs_state = zink_bind_gs_state;
+   ctx->base.bind_gs_state = (zink_debug & ZINK_DEBUG_EMUGS) ? bind_emulated_gs : zink_bind_gs_state;
    ctx->base.delete_gs_state = zink_delete_cached_shader_state;
 
    ctx->base.create_tcs_state = zink_create_cached_shader_state;
@@ -2687,7 +3634,7 @@ zink_program_init(struct zink_context *ctx)
    ctx->base.delete_tcs_state = zink_delete_cached_shader_state;
 
    ctx->base.create_tes_state = zink_create_cached_shader_state;
-   ctx->base.bind_tes_state = zink_bind_tes_state;
+   ctx->base.bind_tes_state = (zink_debug & ZINK_DEBUG_EMUGS) ? bind_emulated_tes : zink_bind_tes_state;
    ctx->base.delete_tes_state = zink_delete_cached_shader_state;
 
    ctx->base.create_ts_state = zink_create_cached_shader_state;

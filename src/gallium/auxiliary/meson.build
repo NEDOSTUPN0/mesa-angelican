@@ -291,6 +291,15 @@ if dep_libdrm.found()
   )
 endif
 
+if draw_with_llvm or with_gallium_zink
+  files_libgallium += files(
+    'tessellator/tessellator.cpp',
+    'tessellator/tessellator.hpp',
+    'tessellator/p_tessellator.cpp',
+    'tessellator/p_tessellator.h',
+  )
+endif
+
 if draw_with_llvm
   files_libgallium += files(
     'gallivm/lp_bld_arit.c',
@@ -371,10 +380,6 @@ if draw_with_llvm
     'draw/draw_llvm.h',
     'draw/draw_pt_fetch_shade_pipeline_llvm.c',
     'draw/draw_vs_llvm.c',
-    'tessellator/tessellator.cpp',
-    'tessellator/tessellator.hpp',
-    'tessellator/p_tessellator.cpp',
-    'tessellator/p_tessellator.h',
     'nir/nir_to_tgsi_info.c',
     'nir/nir_to_tgsi_info.h',
   )

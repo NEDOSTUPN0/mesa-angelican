@@ -134,6 +134,8 @@ p_tess_init(enum mesa_prim tes_prim_mode,
    using pipe_tessellator_wrap::pipe_ts;
 
    mem = align_malloc(sizeof(pipe_ts), 256);
+   if (!mem)
+      return nullptr;
 
    pipe_ts* tessellator = new (mem) pipe_ts();
 
