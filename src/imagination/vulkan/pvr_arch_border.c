@@ -40,6 +40,7 @@
 #include "util/format/format_utils.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
+#include "util/format_srgb.h"
 #include "util/log.h"
 #include "util/macros.h"
 #include "vk_format.h"
@@ -674,13 +675,19 @@ static VkResult pvr_border_color_table_create_custom_entry(
    uint32_t *const index_out)
 {
    const bool is_int = vk_border_color_is_int(sampler->vk.border_color);
-   const VkClearColorValue color = sampler->vk.border_color_value;
+   VkClearColorValue color = sampler->vk.border_color_value;
    const VkFormat vk_format = sampler->vk.format;
    const bool map_table = !table->table->bo->map;
    VkResult result;
    int32_t index;
 
    assert(vk_format != VK_FORMAT_UNDEFINED);
+
+   /* The hardware decodes the border colour like a texel. */
+   if (vk_format_is_srgb(vk_format)) {
+      for (unsigned i = 0; i < 3; i++)
+         color.float32[i] = util_format_linear_to_srgb_float(color.float32[i]);
+   }
 
    index = pvr_border_color_table_alloc_entry(table);
    if (index < 0)
