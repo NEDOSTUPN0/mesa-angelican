@@ -37,6 +37,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
 #include "util/bitset.h"
+#include "util/format/format_utils.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
 #include "util/log.h"
@@ -145,6 +146,20 @@ static const struct pvr_tex_format_compressed_table_entry {
    struct pvr_tex_format_compressed_description desc;
    bool present;
 } pvr_tex_format_compressed_table[PVR_TEX_FORMAT_COUNT] = {
+   /*   0 */ FORMAT(ASTC_4X4, ASTC_4x4, U8U8U8U8),
+   /*   1 */ FORMAT(ASTC_5X4, ASTC_5x4, U8U8U8U8),
+   /*   2 */ FORMAT(ASTC_5X5, ASTC_5x5, U8U8U8U8),
+   /*   3 */ FORMAT(ASTC_6X5, ASTC_6x5, U8U8U8U8),
+   /*   4 */ FORMAT(ASTC_6X6, ASTC_6x6, U8U8U8U8),
+   /*   5 */ FORMAT(ASTC_8X5, ASTC_8x5, U8U8U8U8),
+   /*   6 */ FORMAT(ASTC_8X6, ASTC_8x6, U8U8U8U8),
+   /*   7 */ FORMAT(ASTC_8X8, ASTC_8x8, U8U8U8U8),
+   /*   8 */ FORMAT(ASTC_10X5, ASTC_10x5, U8U8U8U8),
+   /*   9 */ FORMAT(ASTC_10X6, ASTC_10x6, U8U8U8U8),
+   /*  10 */ FORMAT(ASTC_10X8, ASTC_10x8, U8U8U8U8),
+   /*  11 */ FORMAT(ASTC_10X10, ASTC_10x10, U8U8U8U8),
+   /*  12 */ FORMAT(ASTC_12X10, ASTC_12x10, U8U8U8U8),
+   /*  13 */ FORMAT(ASTC_12X12, ASTC_12x12, U8U8U8U8),
    /*  68 */ FORMAT(ETC2_RGB, ETC2_RGB8, U8U8U8U8),
    /*  69 */ FORMAT(ETC2A_RGBA, ETC2_RGBA8, U8U8U8U8),
    /*  70 */ FORMAT(ETC2_PUNCHTHROUGHA, ETC2_RGB8A1, U8U8U8U8),
@@ -220,6 +235,149 @@ static inline void pvr_border_color_table_pack_single(
    }
 }
 
+static void pvr_store_be64(uint8_t dst[static 8], uint64_t value)
+{
+   for (unsigned i = 0; i < 8; i++)
+      dst[i] = value >> (56 - i * 8);
+}
+
+/* ETC2 planar mode with the same colour in all corners (RGB676). */
+static uint64_t pvr_etc2_solid_rgb(const float color[static 3])
+{
+   const uint64_t r = _mesa_float_to_unorm(color[0], 6);
+   const uint64_t g = _mesa_float_to_unorm(color[1], 7);
+   const uint64_t b = _mesa_float_to_unorm(color[2], 6);
+   uint64_t block = 0;
+
+   block |= r << 57 | (g >> 6) << 56;
+   block |= (g & 0x3f) << 49 | (b >> 5) << 48;
+   block |= ((b >> 3) & 3) << 43 | (b & 7) << 39;
+   block |= (r >> 1) << 34 | 1ull << 33 | (r & 1) << 32;
+   block |= g << 25 | b << 19 | r << 13 | g << 6 | b;
+
+   /* The mode is selected by an overflow of blue in the differential mode,
+    * with red and green in range.
+    */
+   if (r & 2)
+      block |= 1ull << 63;
+
+   if (g & 2)
+      block |= 1ull << 55;
+
+   if (((b >> 3) & 3) + ((b >> 1) & 3) >= 4)
+      block |= 7ull << 45;
+   else
+      block |= 1ull << 42;
+
+   return block;
+}
+
+/* EAC block that has the same modifier in all texels. Table 13 holds the
+ * modifiers -1, -2, -3, -10, 0, 1, 2, 9.
+ */
+static uint64_t pvr_eac_solid(uint8_t base, unsigned multiplier, int modifier)
+{
+   static const int8_t modifiers[8] = { -1, -2, -3, -10, 0, 1, 2, 9 };
+   unsigned index = 0;
+
+   for (unsigned i = 1; i < ARRAY_SIZE(modifiers); i++) {
+      if (abs(modifiers[i] - modifier) < abs(modifiers[index] - modifier))
+         index = i;
+   }
+
+   uint64_t block = (uint64_t)base << 56 | (uint64_t)multiplier << 52 |
+                    UINT64_C(13) << 48;
+   for (unsigned i = 0; i < 16; i++)
+      block |= (uint64_t)index << (i * 3);
+
+   return block;
+}
+
+static uint64_t pvr_eac_solid_r11(float value, bool is_signed)
+{
+   /* A multiplier of zero adds the modifier to the 11 bit value; the outermost
+    * modifiers are used to reach the ends of the range.
+    */
+   if (is_signed) {
+      const int v = _mesa_float_to_snorm(value, 11);
+      const int base = CLAMP((v + (v < 0 ? -4 : 4)) / 8, -127, 127);
+
+      if (abs(v) >= 1023)
+         return pvr_eac_solid(base, 0, v < 0 ? -10 : 9);
+
+      return pvr_eac_solid(base, 0, v - base * 8);
+   }
+
+   const int v = _mesa_float_to_unorm(value, 11);
+
+   if (v == 0 || v == 2047)
+      return pvr_eac_solid(v >> 3, 0, v ? 9 : -10);
+
+   return pvr_eac_solid(v >> 3, 0, (v & 7) - 4);
+}
+
+/* Block of a single colour, for the devices that decompress the border. */
+static void pvr_border_color_compress(uint8_t dst[static 16],
+                                      const float color[static 4],
+                                      const uint32_t tex_format)
+{
+   switch (tex_format) {
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_RGB:
+      pvr_store_be64(dst, pvr_etc2_solid_rgb(color));
+      break;
+
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2A_RGBA:
+      pvr_store_be64(dst,
+                     pvr_eac_solid(_mesa_float_to_unorm(color[3], 8), 1, 0));
+      pvr_store_be64(dst + 8, pvr_etc2_solid_rgb(color));
+      break;
+
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA:
+      /* Index 2 of the non-opaque differential mode is transparent black. */
+      pvr_store_be64(dst,
+                     color[3] >= 0.5f ? pvr_etc2_solid_rgb(color)
+                                      : UINT64_C(0xffff0000));
+      break;
+
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_UNSIGNED:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_SIGNED:
+      pvr_store_be64(
+         dst,
+         pvr_eac_solid_r11(
+            color[0],
+            tex_format == ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_SIGNED));
+      break;
+
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_UNSIGNED:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED:
+      for (unsigned i = 0; i < 2; i++) {
+         pvr_store_be64(
+            dst + i * 8,
+            pvr_eac_solid_r11(
+               color[i],
+               tex_format == ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED));
+      }
+      break;
+
+   default: {
+      /* ASTC void-extent block without coordinates. */
+      uint16_t rgba[4];
+
+      assert(tex_format <= ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_12X12);
+
+      dst[0] = 0xfc;
+      dst[1] = 0xfd;
+      memset(&dst[2], 0xff, 6);
+
+      for (unsigned i = 0; i < 4; i++)
+         rgba[i] = _mesa_float_to_unorm(color[i], 16);
+
+      memcpy(&dst[8], rgba, sizeof(rgba));
+      break;
+   }
+   }
+}
+
 static inline void pvr_border_color_table_pack_single_compressed(
    struct pvr_border_color_table_value *const dst,
    const union pipe_color_union *const color,
@@ -241,9 +399,9 @@ static inline void pvr_border_color_table_pack_single_compressed(
 
    memset(dst->value, 0, sizeof(dst->value));
 
-   pvr_finishme("Devices without tpu_border_colour_enhanced require entries "
-                "for compressed formats to be stored in the table "
-                "pre-compressed.");
+   /* There are no compressed integer formats. */
+   if (!is_int)
+      pvr_border_color_compress(dst->value, color->f, pvr_tex_fmt_desc->tex_format);
 }
 
 static int32_t
@@ -556,7 +714,7 @@ VkResult pvr_arch_border_color_table_get_or_create_entry(
 {
    const VkBorderColor vk_type = sampler->vk.border_color;
 
-   if (vk_type <= PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES) {
+   if (vk_type < PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES) {
       *index_out = vk_type;
       return VK_SUCCESS;
    }
