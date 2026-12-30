@@ -240,7 +240,6 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
 
       surface->width = MAX2(1U, DIV_ROUND_UP(surface->width, block_width));
       surface->height = MAX2(1U, DIV_ROUND_UP(surface->height, block_height));
-      surface->stride = MAX2(1U, DIV_ROUND_UP(surface->stride, block_width));
 
       rect->offset.x /= block_width;
       rect->offset.y /= block_height;
@@ -907,18 +906,22 @@ end_cmd_copy_image2:
 static void pvr_align_buffer_surface(struct pvr_transfer_cmd_surface *surface,
                                      VkRect2D *rect)
 {
-   const uint32_t unaligned = surface->dev_addr.addr & 3U;
-   uint32_t texels;
+   const uint32_t texel_size = vk_format_get_blocksize(surface->vk_format);
+   uint32_t texels = 0U;
 
-   if (!unaligned)
+   /* Go back by whole texels, which can be more than three bytes for texels of
+    * three components. The offset into the buffer is a multiple of the texel
+    * size, so this never goes past its start.
+    */
+   while (texels < 4U && (surface->dev_addr.addr - texels * texel_size) & 3U)
+      texels++;
+
+   if (!texels || texels == 4U)
       return;
 
    assert(surface->mem_layout == PVR_MEMLAYOUT_LINEAR);
-   assert(unaligned % vk_format_get_blocksize(surface->vk_format) == 0U);
 
-   texels = unaligned / vk_format_get_blocksize(surface->vk_format);
-
-   surface->dev_addr.addr -= unaligned;
+   surface->dev_addr.addr -= texels * texel_size;
    surface->width += texels;
    rect->offset.x += texels;
 
@@ -935,7 +938,9 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const VkFormat dst_format,
                                        const uint32_t flags)
 {
-   enum pipe_format pformat = vk_format_to_pipe_format(dst_format);
+   enum pipe_format pformat = vk_format_to_pipe_format(
+      vk_format_get_plane_aspect_format(image->vk.format,
+                                        region->imageSubresource.aspectMask));
    uint32_t row_length_in_texels;
    uint32_t buffer_slice_size;
    uint32_t buffer_layer_size;
@@ -953,17 +958,15 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
    else
       height_in_blks = region->bufferImageHeight;
 
-   if (util_format_is_compressed(pformat)) {
-      uint32_t block_width = util_format_get_blockwidth(pformat);
-      uint32_t block_height = util_format_get_blockheight(pformat);
-      uint32_t block_size = util_format_get_blocksize(pformat);
+   row_length = row_length_in_texels;
 
-      height_in_blks = DIV_ROUND_UP(height_in_blks, block_height);
-      row_length_in_texels =
-         DIV_ROUND_UP(row_length_in_texels, block_width) * block_size;
+   if (util_format_is_compressed(pformat)) {
+      height_in_blks =
+         DIV_ROUND_UP(height_in_blks, util_format_get_blockheight(pformat));
+      row_length = DIV_ROUND_UP(row_length, util_format_get_blockwidth(pformat));
    }
 
-   row_length = row_length_in_texels * vk_format_get_blocksize(src_format);
+   row_length *= vk_format_get_blocksize(src_format);
 
    buffer_slice_size = height_in_blks * row_length;
    buffer_layer_size = buffer_slice_size * region->imageExtent.depth;
@@ -1139,9 +1142,6 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
       region->imageSubresource.baseArrayLayer +
       vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
 
-   buffer_slice_size = buffer_image_height * buffer_row_length *
-                       vk_format_get_blocksize(dst_format);
-
    max_depth_slice = region->imageExtent.depth + region->imageOffset.z;
 
    pvr_setup_buffer_surface(
@@ -1155,6 +1155,10 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
       buffer_row_length,
       buffer_image_height,
       buffer_row_length);
+
+   /* The surface is in blocks for compressed formats. */
+   buffer_slice_size = dst_surface.height * dst_surface.stride *
+                       vk_format_get_blocksize(dst_format);
 
    dst_rect.extent.width = region->imageExtent.width;
    dst_rect.extent.height = region->imageExtent.height;
@@ -1205,8 +1209,7 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
        * buffers one row at a time instead; a single row takes any stride.
        */
       const bool split_rows = (dst_surface.stride & 1U) &&
-                              dst_rect.extent.height > 1U &&
-                              !util_format_is_compressed(pformat);
+                              dst_rect.extent.height > 1U;
       const uint32_t rows = split_rows ? dst_rect.extent.height : 1U;
       const uint32_t row_size =
          dst_surface.stride * vk_format_get_blocksize(dst_format);
