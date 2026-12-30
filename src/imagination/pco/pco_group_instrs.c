@@ -163,20 +163,29 @@ static inline void calc_align_padding(pco_igrp *last_igrp,
       unsigned padding = ROGUE_ICACHE_ALIGN - offset_align;
       *offset_bytes += padding;
 
-      /* Pad the size of the penultimate igrp. */
-      pco_igrp *penultimate_igrp = pco_prev_igrp(last_igrp);
+      /* Pad the groups in front of the last one. The length field has four
+       * bits, so a group cannot grow beyond ROGUE_MAX_INSTR_BYTES: what does not
+       * fit goes to the groups before it. There is always enough room, as groups
+       * that are all full would leave the last one aligned.
+       */
+      pco_igrp *next = last_igrp;
+      while (padding) {
+         pco_igrp *igrp = pco_prev_igrp(next);
+         assert(igrp);
 
-      /* If we only have one igrp then its offset will be zero. */
-      assert(penultimate_igrp);
+         /* Everything that follows moves by what is still to be added. */
+         next->enc.offset += padding;
 
-      penultimate_igrp->enc.len.align_padding += padding;
-      penultimate_igrp->enc.len.total += padding;
+         unsigned space = ROGUE_MAX_INSTR_BYTES - igrp->enc.len.total;
+         unsigned pad = MIN2(padding, space);
 
-      /* Update the penultimate igrp header length. */
-      penultimate_igrp->hdr.length = penultimate_igrp->enc.len.total / 2;
+         igrp->enc.len.align_padding += pad;
+         igrp->enc.len.total += pad;
+         igrp->hdr.length = igrp->enc.len.total / 2;
 
-      /* Update the offset of the last igrp. */
-      last_igrp->enc.offset += padding;
+         padding -= pad;
+         next = igrp;
+      }
    }
 }
 
