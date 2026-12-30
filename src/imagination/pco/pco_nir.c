@@ -667,6 +667,8 @@ static void pco_nir_promote_ubos(nir_shader *nir, pco_data *data)
          if (binding_data->is_inline_ubo || binding_data->is_dyn_buf ||
              binding_data->promoted.count)
             why = "inline/dynamic/array";
+         else if (binding_data->is_update_after_bind)
+            why = "update after bind";
          else if (DIV_ROUND_UP(cand[c].end, 4) > PCO_PROMOTE_UBO_MAX_DWORDS)
             why = "too large";
          else if (common->promoted_ubo_count ==
@@ -1172,13 +1174,195 @@ static inline bool should_spill_shmem(const pco_ctx *ctx, unsigned shared_size)
    return ((float)shared_size / (float)max_shmem) > PCO_SHMEM_THRESHOLD;
 }
 
+/** Returns the number of elements of a descriptor array, 0 if it is unknown. */
+static unsigned desc_array_count(const nir_deref_instr *deref,
+                                 const pco_common_data *common)
+{
+   const nir_variable *var = nir_deref_instr_get_variable(deref);
+
+   if (!var || var->data.descriptor_set >= ARRAY_SIZE(common->desc_sets))
+      return 0;
+
+   const pco_descriptor_set_data *set =
+      &common->desc_sets[var->data.descriptor_set];
+
+   if (!set->bindings || var->data.binding >= set->binding_count)
+      return 0;
+
+   return set->bindings[var->data.binding].descriptor_count;
+}
+
+static bool lower_non_uniform_access(nir_builder *b,
+                                     nir_instr *instr,
+                                     void *cb_data)
+{
+   const pco_common_data *common = cb_data;
+   nir_src *srcs[2] = { NULL };
+   unsigned num_srcs = 0;
+   nir_def *def = NULL;
+
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      int texture = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+      int sampler = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+
+      if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
+         return false;
+
+      if (tex->texture_non_uniform && texture >= 0)
+         srcs[num_srcs++] = &tex->src[texture].src;
+
+      if (tex->sampler_non_uniform && sampler >= 0)
+         srcs[num_srcs++] = &tex->src[sampler].src;
+
+      def = &tex->def;
+   } else if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+      if (intr->intrinsic != nir_intrinsic_image_deref_load &&
+          intr->intrinsic != nir_intrinsic_image_deref_store)
+         return false;
+
+      if (nir_intrinsic_access(intr) & ACCESS_NON_UNIFORM)
+         srcs[num_srcs++] = &intr->src[0];
+
+      if (intr->intrinsic == nir_intrinsic_image_deref_load)
+         def = &intr->def;
+   }
+
+   /* Drop the sources with a constant index. */
+   unsigned num_loops = 0;
+   for (unsigned u = 0; u < num_srcs; ++u) {
+      nir_deref_instr *deref = nir_src_as_deref(*srcs[u]);
+
+      if (deref->deref_type == nir_deref_type_array &&
+          !nir_src_is_const(deref->arr.index) &&
+          desc_array_count(deref, common) > 1)
+         srcs[num_loops++] = srcs[u];
+   }
+
+   if (!num_loops)
+      return false;
+
+   nir_deref_instr *derefs[2];
+   for (unsigned u = 0; u < num_loops; ++u)
+      derefs[u] = nir_src_as_deref(*srcs[u]);
+
+   /* Combined image samplers. */
+   const bool same =
+      num_loops == 2 &&
+      nir_deref_instr_get_variable(derefs[0]) ==
+         nir_deref_instr_get_variable(derefs[1]) &&
+      derefs[0]->arr.index.ssa == derefs[1]->arr.index.ssa;
+   if (same)
+      num_loops = 1;
+
+   b->cursor = nir_before_instr(instr);
+
+   nir_variable *result = NULL;
+   if (def) {
+      result = nir_local_variable_create(
+         b->impl,
+         glsl_vector_type(def->bit_size == 16 ? GLSL_TYPE_UINT16
+                                              : GLSL_TYPE_UINT,
+                          def->num_components),
+         "non_uniform_result");
+      nir_store_var(b,
+                    result,
+                    nir_imm_zero(b, def->num_components, def->bit_size),
+                    nir_component_mask(def->num_components));
+   }
+
+   nir_loop *loops[2];
+   nir_def *elems[2];
+   for (unsigned u = 0; u < num_loops; ++u) {
+      nir_variable *elem_var =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "elem");
+      nir_def *index = nir_u2u32(b, derefs[u]->arr.index.ssa);
+      nir_store_var(b, elem_var, nir_imm_int(b, 0), 1);
+
+      loops[u] = nir_push_loop(b);
+      elems[u] = nir_load_var(b, elem_var);
+      nir_break_if(b,
+                   nir_uge_imm(b,
+                               elems[u],
+                               desc_array_count(derefs[u], common)));
+      nir_store_var(b, elem_var, nir_iadd_imm(b, elems[u], 1), 1);
+      nir_push_if(b, nir_ieq(b, elems[u], index));
+   }
+
+   /* Move the instruction itself, the uses of its result are rewritten. */
+   nir_def *undef = def ? nir_undef(b, def->num_components, def->bit_size)
+                        : NULL;
+   for (unsigned u = 0; u < num_loops; ++u) {
+      nir_deref_instr *elem_deref =
+         nir_build_deref_array(b,
+                               nir_deref_instr_parent(derefs[u]),
+                               elems[u]);
+      nir_src_rewrite(srcs[u], &elem_deref->def);
+      if (same)
+         nir_src_rewrite(srcs[1], &elem_deref->def);
+   }
+
+   if (def)
+      nir_def_rewrite_uses(def, undef);
+
+   nir_instr_move(b->cursor, instr);
+   b->cursor = nir_after_instr(instr);
+
+   if (instr->type == nir_instr_type_tex) {
+      nir_instr_as_tex(instr)->texture_non_uniform = false;
+      nir_instr_as_tex(instr)->sampler_non_uniform = false;
+   } else {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      nir_intrinsic_set_access(intr,
+                               nir_intrinsic_access(intr) &
+                                  ~ACCESS_NON_UNIFORM);
+   }
+
+   if (def) {
+      nir_store_var(b,
+                    result,
+                    def,
+                    nir_component_mask(def->num_components));
+   }
+
+   for (unsigned u = num_loops; u-- > 0;) {
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+      nir_pop_loop(b, loops[u]);
+   }
+
+   if (def)
+      nir_def_rewrite_uses(undef, nir_load_var(b, result));
+
+   return true;
+}
+
 /**
- * \brief Lowers a NIR shader.
+ * \brief Accesses the elements of a texture or image array one after another
+ * if the index differs between instances.
  *
- * \param[in] ctx PCO compiler context.
- * \param[in,out] nir NIR shader.
- * \param[in,out] data Shader data.
+ * The hardware uses the image and sampler state of the first instance for all
+ * of them. The subgroup operations of the common lowering only work in compute
+ * shaders, and the arrays are small as all descriptors are in registers.
+ * Buffer addresses and queries are handled per instance.
  */
+static bool pco_nir_lower_non_uniform_access(nir_shader *nir, pco_data *data)
+{
+   NIR_PASS(_, nir, nir_opt_non_uniform_access);
+
+   if (!nir_shader_instructions_pass(nir,
+                                     lower_non_uniform_access,
+                                     nir_metadata_none,
+                                     &data->common))
+      return false;
+
+   nir_lower_vars_to_ssa(nir);
+
+   return true;
+}
+
 /**
  * \brief Picks an F16SOP blend mode for RT0, or PCO_SOP_BLEND_NONE.
  *
@@ -1302,6 +1486,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
       pco_nir_link_clip_cull_vars(nir, NULL);
+
+   NIR_PASS(_, nir, pco_nir_lower_non_uniform_access, data);
 
    NIR_PASS(_,
             nir,

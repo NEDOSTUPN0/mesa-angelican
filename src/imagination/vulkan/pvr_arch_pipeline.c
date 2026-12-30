@@ -2538,6 +2538,13 @@ static void pvr_init_descriptors(pco_data *data,
          binding_data->is_inline_ubo = layout_binding->type ==
                                        VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
 
+         binding_data->descriptor_count = layout_binding->descriptor_count;
+
+         binding_data->is_update_after_bind =
+            layout_binding->flags &
+            (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+             VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+
          binding_data->is_dyn_buf =
             layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
             layout_binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||

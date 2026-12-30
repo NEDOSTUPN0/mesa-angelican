@@ -56,6 +56,9 @@
 #include "vk_util.h"
 #include "vulkan/util/vk_enum_to_str.h"
 
+/* The descriptors of a stage have to fit into its shared registers. */
+#define PVR_MAX_SET_SIZE (ROGUE_MAX_PIXEL_SHARED_REGISTERS * sizeof(uint32_t))
+
 static bool
 binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
 {
@@ -326,8 +329,11 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
       }
    }
 
+   /* The shaders load whole sets, including the part of a variable count binding
+    * that was not allocated.
+    */
    result = pvr_bo_suballoc(&device->suballoc_general,
-                            bo_size,
+                            bo_size + PVR_MAX_SET_SIZE,
                             cache_line_size,
                             false,
                             &pool->pvr_bo);
@@ -436,6 +442,7 @@ static VkResult
 pvr_descriptor_set_create(struct pvr_device *device,
                           struct pvr_descriptor_pool *pool,
                           struct pvr_descriptor_set_layout *layout,
+                          uint32_t variable_count,
                           struct pvr_descriptor_set **const descriptor_set_out)
 {
    struct pvr_descriptor_set *set;
@@ -456,6 +463,17 @@ pvr_descriptor_set_create(struct pvr_device *device,
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    set->size = layout->size;
+   if (layout->binding_count) {
+      const struct pvr_descriptor_set_layout_binding *last =
+         &layout->bindings[layout->binding_count - 1];
+
+      if (last->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT &&
+          last->offset != ~0U) {
+         set->size = last->offset +
+                     MIN2(variable_count, last->descriptor_count) * last->stride;
+      }
+   }
+
    if (set->size > 0) {
       result = pvr_pool_alloc(pool, set->size, &set->dev_addr, &set->mapping);
       if (result != VK_SUCCESS)
@@ -492,9 +510,10 @@ pvr_AllocateDescriptorSets(VkDevice _device,
    VkResult result;
    uint32_t i;
 
-   vk_foreach_struct_const (sType, ext, pAllocateInfo->pNext) {
-      vk_debug_ignored_stype(sType);
-   }
+   const VkDescriptorSetVariableDescriptorCountAllocateInfo *variable_info =
+      vk_find_struct_const(
+         pAllocateInfo->pNext,
+         DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO);
 
    for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
       VK_FROM_HANDLE(pvr_descriptor_set_layout,
@@ -502,7 +521,13 @@ pvr_AllocateDescriptorSets(VkDevice _device,
                      pAllocateInfo->pSetLayouts[i]);
       struct pvr_descriptor_set *set;
 
-      result = pvr_descriptor_set_create(device, pool, layout, &set);
+      const uint32_t variable_count =
+         variable_info && i < variable_info->descriptorSetCount
+            ? variable_info->pDescriptorCounts[i]
+            : 0;
+
+      result =
+         pvr_descriptor_set_create(device, pool, layout, variable_count, &set);
       if (result != VK_SUCCESS)
          goto err_free_descriptor_sets;
 
@@ -549,10 +574,51 @@ void pvr_GetDescriptorSetLayoutSupport(
    const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
    VkDescriptorSetLayoutSupport *pSupport)
 {
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo *flags_info =
+      vk_find_struct_const(
+         pCreateInfo->pNext,
+         DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
+   VkDescriptorSetVariableDescriptorCountLayoutSupport *variable_support =
+      vk_find_struct(pSupport->pNext,
+                     DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT);
+   const VkDescriptorSetLayoutBinding *variable_binding = NULL;
    uint32_t descriptor_count = 0;
+   uint64_t size = 0;
 
-   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
-      descriptor_count += pCreateInfo->pBindings[i].descriptorCount;
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[i];
+
+      if (flags_info && i < flags_info->bindingCount &&
+          flags_info->pBindingFlags[i] &
+             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
+         variable_binding = binding;
+      }
+
+      descriptor_count += binding->descriptorCount;
+      if (binding != variable_binding && binding->descriptorCount) {
+         size += (uint64_t)binding->descriptorCount *
+                 pvr_descriptor_size(binding->descriptorType) *
+                 binding_plane_count(binding);
+      }
+   }
 
    pSupport->supported = descriptor_count <= PVR_MAX_DESCRIPTORS_PER_SET;
+
+   if (variable_support) {
+      variable_support->maxVariableDescriptorCount = 0;
+
+      if (variable_binding && size < PVR_MAX_SET_SIZE) {
+         const uint32_t limit =
+            variable_binding->descriptorType ==
+                  VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
+               ? device->pdevice->vk.properties.maxInlineUniformBlockSize
+               : PVR_MAX_DESCRIPTORS_PER_SET;
+
+         variable_support->maxVariableDescriptorCount =
+            MIN2(limit,
+                 (PVR_MAX_SET_SIZE - size) /
+                    pvr_descriptor_size(variable_binding->descriptorType));
+      }
+   }
 }

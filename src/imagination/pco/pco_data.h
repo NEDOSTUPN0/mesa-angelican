@@ -185,6 +185,9 @@ typedef struct _pco_binding_data {
    /** Whether the descriptor binding is a combined image sampler. */
    bool is_img_smp;
 
+   /** Number of array elements. */
+   unsigned descriptor_count;
+
    /** Descriptors per array element: one for each plane of a YCbCr image. */
    unsigned planes;
 
@@ -193,6 +196,11 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is a dynamic buffer. */
    bool is_dyn_buf;
+
+   /** Whether the descriptors may be written or left invalid after the set was
+    * bound, so the driver can't look at them while recording.
+    */
+   bool is_update_after_bind;
 
    /** Shared registers holding the UBO contents (DMA'd by the PDS on every
     * task), count 0 if the UBO is not promoted.
