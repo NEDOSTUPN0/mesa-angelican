@@ -47,7 +47,6 @@ pvr_files = files(
   'pvr_formats.c',
   'pvr_image.c',
   'pvr_instance.c',
-  'pvr_nir_lower_ycbcr.c',
   'pvr_physical_device.c',
   'pvr_transfer_frag_store.c',
   'pvr_query.c',

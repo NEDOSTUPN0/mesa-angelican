@@ -112,6 +112,17 @@ static bool lower_tex_deref_to_binding(nir_builder *b,
 
    set_resource_used(common, desc_set, binding);
 
+   /* Each plane of a YCbCr image has its own descriptor. */
+   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+   if (desc_set_data->bindings && binding < desc_set_data->binding_count &&
+       desc_set_data->bindings[binding].planes > 1) {
+      elem = nir_imul_imm(b, elem, desc_set_data->bindings[binding].planes);
+
+      const int plane_index = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+      if (plane_index >= 0)
+         elem = nir_iadd(b, elem, tex->src[plane_index].src.ssa);
+   }
+
    uint32_t desc_set_binding = pco_pack_desc(desc_set, binding);
    if (deref_src->src_type == nir_tex_src_texture_deref) {
       tex->texture_index = desc_set_binding;
@@ -172,6 +183,12 @@ lower_tex_derefs(nir_builder *b, nir_tex_instr *tex, pco_common_data *common)
       progress |= lower_tex_deref_to_binding(b, tex, deref_index, common);
    else if (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms)
       progress |= add_txf_sampler(b, tex, common);
+
+   deref_index = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+   if (deref_index >= 0) {
+      nir_tex_instr_remove_src(tex, deref_index);
+      progress = true;
+   }
 
    return progress;
 }

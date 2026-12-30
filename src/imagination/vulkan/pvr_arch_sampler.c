@@ -190,12 +190,6 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
 
       if (pCreateInfo->unnormalizedCoordinates)
          word.non_normalized_coords = true;
-
-      /* These fields overlap with plane addresses on rogue */
-      if (sampler->vk.ycbcr_conversion) {
-         word.bordercolor_index = 0;
-         word.addrmode_w = ROGUE_TEXSTATE_ADDRMODE_REPEAT;
-      }
    }
 
    /* CEMEDGE_DONTFILTER is ignored by GE8320, only CR_TPU can turn off the
@@ -206,20 +200,6 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          !!(pCreateInfo->flags &
             VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
    }
-
-#ifndef NDEBUG
-   /* YUV plane addresses are stored in the sampler on rogue. We need to add
-    * them whilst writing descriptor sets. We assert here that none of the
-    * bits that overlap with plane addresses are set.
-    */
-   if (sampler->vk.ycbcr_conversion) {
-      uint64_t yuv_word0_addr_mask = 0;
-      pvr_csb_pack (&yuv_word0_addr_mask, TEXSTATE_SAMPLER_WORD0, word) {
-         word.texaddr_plane2_lo = PVR_DEV_ADDR(~0);
-      }
-      assert(!(sampler->descriptor.words[0] & yuv_word0_addr_mask));
-   }
-#endif
 
    /* Setup gather sampler. */
 
@@ -234,6 +214,21 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
    memcpy(&sampler->descriptor.gather_words[1],
           &sampler->descriptor.words[1],
           sizeof(sampler->descriptor.words[1]));
+
+   sampler->chroma_descriptor = sampler->descriptor;
+   if (sampler->vk.ycbcr_conversion) {
+      const enum ROGUE_TEXSTATE_FILTER chroma_filter =
+         sampler->vk.ycbcr_conversion->state.chroma_filter == VK_FILTER_LINEAR
+            ? ROGUE_TEXSTATE_FILTER_LINEAR
+            : ROGUE_TEXSTATE_FILTER_POINT;
+
+      ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&sampler->descriptor.words[0],
+                                          &word0);
+      word0.minfilter = chroma_filter;
+      word0.magfilter = chroma_filter;
+      ROGUE_TEXSTATE_SAMPLER_WORD0_pack(&sampler->chroma_descriptor.words[0],
+                                        &word0);
+   }
 
    *pSampler = pvr_sampler_to_handle(sampler);
 

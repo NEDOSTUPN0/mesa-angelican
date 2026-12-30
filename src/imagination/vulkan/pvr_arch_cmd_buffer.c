@@ -1143,7 +1143,8 @@ static void pvr_setup_pbe_state(
    uint32_t view_index)
 {
    const struct pvr_image *image = pvr_image_view_get_image(iview);
-   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+   const struct pvr_image_plane *plane =
+      pvr_plane_from_aspect_const(image, iview->vk.aspects);
    uint32_t level_pitch = plane->mip_levels[iview->vk.base_mip_level].pitch;
 
    struct pvr_pbe_surf_params surface_params;
@@ -1184,8 +1185,8 @@ static void pvr_setup_pbe_state(
     * level?
     */
    surface_params.addr = PVR_DEV_ADDR_OFFSET(
-      image->vma->dev_addr,
-      plane->layer_size * view_index +
+      image->dev_addr,
+      plane->offset + plane->layer_size * view_index +
          plane->mip_levels[iview->vk.base_mip_level].offset);
 
    if (!iview->vk.storage.z_slice_offset) {

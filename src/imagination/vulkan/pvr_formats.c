@@ -278,7 +278,10 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
          }
 
          if (ycbcr_info) {
-            flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT;
+            flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT |
+                     VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
+                     VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
+                     VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
          } else {
             flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
          }
@@ -294,7 +297,10 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
          }
 
          if (ycbcr_info) {
-            flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT;
+            flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT |
+                     VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
+                     VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
+                     VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
          } else {
             flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
          }
@@ -487,7 +493,8 @@ static void pvr_get_drm_format_modifier_properties_list(
 
       vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT, &out, mp) {
          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
-         mp->drmFormatModifierPlaneCount = 1;
+         mp->drmFormatModifierPlaneCount =
+            vk_format_get_plane_count(vk_format);
          mp->drmFormatModifierTilingFeatures =
             vk_format_features2_to_features(linear_features);
       }
@@ -502,7 +509,8 @@ static void pvr_get_drm_format_modifier_properties_list(
 
       vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT, &out, mp) {
          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
-         mp->drmFormatModifierPlaneCount = 1;
+         mp->drmFormatModifierPlaneCount =
+            vk_format_get_plane_count(vk_format);
          mp->drmFormatModifierTilingFeatures = linear_features;
       }
       break;
@@ -840,7 +848,9 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
          break;
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {
          VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props = ext;
-         ycbcr_props->combinedImageSamplerDescriptorCount = 1;
+         /* Each plane has its own descriptor. */
+         ycbcr_props->combinedImageSamplerDescriptorCount =
+            vk_format_get_plane_count(pImageFormatInfo->format);
          break;
       }
       default:

@@ -19,7 +19,6 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
-#include "pvr_ycbcr.h"
 
 static void pvr_adjust_non_compressed_view(const struct pvr_image *image,
                                            const struct pvr_image_plane *plane,
@@ -45,24 +44,72 @@ static void pvr_adjust_non_compressed_view(const struct pvr_image *image,
    info->base_level = 0;
 }
 
-static unsigned int pvr_ycbcr_csc_index(struct vk_ycbcr_conversion *conversion)
+/* The colour conversion is done by the shader and samples the planes one by one,
+ * the low bits of the 10 and 12 bit formats are zero.
+ */
+static VkFormat pvr_get_plane_view_format(VkFormat format, uint8_t plane)
 {
-#define MAPPING(vk, slot_full, slot_narrow)     \
-   [VK_SAMPLER_YCBCR_MODEL_CONVERSION_##vk] = { \
-      PVR_YCBCR_SLOT_##slot_full,               \
-      PVR_YCBCR_SLOT_##slot_narrow              \
+   const VkFormat plane_format = vk_format_get_plane_format(format, plane);
+
+   switch (plane_format) {
+   case VK_FORMAT_R10X6_UNORM_PACK16:
+   case VK_FORMAT_R12X4_UNORM_PACK16:
+      return VK_FORMAT_R16_UNORM;
+
+   case VK_FORMAT_R10X6G10X6_UNORM_2PACK16:
+   case VK_FORMAT_R12X4G12X4_UNORM_2PACK16:
+      return VK_FORMAT_R16G16_UNORM;
+
+   default:
+      return plane_format;
+   }
+}
+
+static void pvr_set_plane(const struct pvr_image *image,
+                          const struct vk_format_ycbcr_info *ycbcr_info,
+                          uint8_t plane_idx,
+                          const struct vk_image_view *view,
+                          struct pvr_texture_state_info *info)
+{
+   const struct pvr_image_plane *plane = &image->planes[plane_idx];
+   const struct vk_format_ycbcr_plane *plane_info =
+      &ycbcr_info->planes[plane_idx];
+
+   info->extent.width =
+      DIV_ROUND_UP(image->vk.extent.width, plane_info->denominator_scales[0]);
+   info->extent.height =
+      DIV_ROUND_UP(image->vk.extent.height, plane_info->denominator_scales[1]);
+   info->stride = plane->physical_extent.width;
+   info->layer_size = plane->layer_size;
+   info->offset = plane->offset + view->base_array_layer * plane->layer_size;
+}
+
+static VkResult
+pvr_pack_ycbcr_view(struct pvr_device *device,
+                    const struct pvr_image *image,
+                    const struct vk_format_ycbcr_info *ycbcr_info,
+                    struct pvr_texture_state_info info,
+                    struct pvr_image_view *iview)
+{
+   for (uint8_t p = 0; p < ycbcr_info->n_planes; p++) {
+      pvr_set_plane(image, ycbcr_info, p, &iview->vk, &info);
+      info.format = pvr_get_plane_view_format(iview->vk.format, p);
+      info.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+      memcpy(info.swizzle,
+             util_format_description(vk_format_to_pipe_format(info.format))
+                ->swizzle,
+             sizeof(info.swizzle));
+
+      VkResult result = pvr_arch_pack_tex_state(
+         device,
+         &info,
+         p ? &iview->chroma_state[p - 1]
+           : &iview->image_state[PVR_TEXTURE_STATE_SAMPLE]);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
-   static unsigned int mapping[][2] = {
-      MAPPING(RGB_IDENTITY, RGB_IDENTITY, RGB_IDENTITY),
-      MAPPING(YCBCR_IDENTITY, YCBCR_IDENTITY_FULL, YCBCR_IDENTITY),
-      MAPPING(YCBCR_709, YCBCR_709_FULL, YCBCR_709),
-      MAPPING(YCBCR_601, YCBCR_601_FULL, YCBCR_601),
-      MAPPING(YCBCR_2020, YCBCR_2020_FULL, YCBCR_2020),
-   };
-   return mapping[conversion->state.ycbcr_model][conversion->state.ycbcr_range];
-
-#undef MAPPING
+   return VK_SUCCESS;
 }
 
 VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
@@ -112,7 +159,8 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.is_cube = (info.type == VK_IMAGE_VIEW_TYPE_CUBE ||
                    info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
    info.array_size = iview->vk.layer_count;
-   info.offset = iview->vk.base_array_layer * plane->layer_size;
+   info.offset =
+      plane->offset + iview->vk.base_array_layer * plane->layer_size;
    info.mipmaps_present = (image->vk.mip_levels > 1) ? true : false;
    info.stride = plane->physical_extent.width;
    info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
@@ -152,39 +200,25 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    pvr_adjust_non_compressed_view(image, plane, &info);
 
    if (ycbcr_iview) {
-      const VkSamplerYcbcrConversionInfo *pConversion =
-         vk_find_struct_const(pCreateInfo->pNext,
-                              SAMPLER_YCBCR_CONVERSION_INFO);
-      VK_FROM_HANDLE(vk_ycbcr_conversion, conversion, pConversion->conversion);
-      assert(conversion);
+      result = pvr_pack_ycbcr_view(device, image, ycbcr_iview, info, iview);
+      if (result != VK_SUCCESS)
+         goto err_vk_image_view_destroy;
 
-      /* UV swizzle is handled by chroma swap instead */
-      input_swizzle[0] = PIPE_SWIZZLE_X;
-      input_swizzle[1] = PIPE_SWIZZLE_Y;
-      input_swizzle[2] = PIPE_SWIZZLE_Z;
-      input_swizzle[3] = PIPE_SWIZZLE_1;
+      *pView = pvr_image_view_to_handle(iview);
 
-      if (conversion->state.mapping[3] == VK_COMPONENT_SWIZZLE_ZERO) {
-         input_swizzle[3] = PIPE_SWIZZLE_0;
-      }
-
-      info.swap_chroma = conversion->state.mapping[0] == VK_COMPONENT_SWIZZLE_B;
-
-      info.csc_coeff_index = pvr_ycbcr_csc_index(conversion);
-
-      pvr_csb_pack (&iview->sampler_words[0], TEXSTATE_SAMPLER_WORD0, cfg) {
-         cfg.texaddr_plane2_lo =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].offset);
-      }
-      pvr_csb_pack (&iview->sampler_words[1], TEXSTATE_SAMPLER_WORD1, cfg) {
-         cfg.texaddr_plane2_hi =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].offset);
-         cfg.texaddr_plane3 =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[2].offset);
-      }
-   } else {
-      vk_component_mapping_to_pipe_swizzle(iview->vk.swizzle, input_swizzle);
+      return VK_SUCCESS;
    }
+
+   if (ycbcr_image) {
+      pvr_set_plane(image,
+                    ycbcr_image,
+                    plane - image->planes,
+                    &iview->vk,
+                    &info);
+      iview->vk.extent = info.extent;
+   }
+
+   vk_component_mapping_to_pipe_swizzle(iview->vk.swizzle, input_swizzle);
 
    enum pipe_format pipe_format =
       vk_format_to_pipe_format(iview->vk.view_format);

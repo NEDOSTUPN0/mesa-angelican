@@ -45,6 +45,7 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/vma.h"
+#include "vk_ycbcr_conversion.h"
 #include "vk_alloc.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_descriptors.h"
@@ -78,6 +79,29 @@ static bool
 binding_has_combined_image_samplers(const VkDescriptorSetLayoutBinding *binding)
 {
    return binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+}
+
+static unsigned
+binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
+{
+   unsigned planes = 1;
+
+   if (!binding_has_combined_image_samplers(binding) ||
+       !binding_has_immutable_samplers(binding)) {
+      return planes;
+   }
+
+   for (unsigned s = 0; s < binding->descriptorCount; ++s) {
+      VK_FROM_HANDLE(pvr_sampler, sampler, binding->pImmutableSamplers[s]);
+
+      if (sampler->vk.ycbcr_conversion) {
+         planes = MAX2(planes,
+                       vk_format_get_plane_count(
+                          sampler->vk.ycbcr_conversion->state.format));
+      }
+   }
+
+   return planes;
 }
 
 static unsigned pvr_descriptor_size(VkDescriptorType type)
@@ -203,7 +227,9 @@ VkResult pvr_CreateDescriptorSetLayout(
       struct pvr_descriptor_set_layout_binding *layout_binding =
          &layout_bindings[binding->binding];
 
-      layout_binding->stride = pvr_descriptor_size(binding->descriptorType);
+      layout_binding->planes = binding_plane_count(binding);
+      layout_binding->stride =
+         pvr_descriptor_size(binding->descriptorType) * layout_binding->planes;
 
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
          layout_binding->offset = ~0;

@@ -20,6 +20,7 @@
 #include "vk_descriptor_set_layout.h"
 
 #include "pvr_common.h"
+#include "pvr_image.h"
 #include "pvr_macros.h"
 #include "pvr_types.h"
 
@@ -36,6 +37,11 @@ struct pvr_descriptor_set_layout_binding {
    unsigned offset; /** Offset within the descriptor set. */
    unsigned dynamic_buffer_idx;
    unsigned stride; /** Stride of each descriptor in this binding. */
+
+   /** Planes of each descriptor, more than one only for immutable samplers with
+    * a YCbCr conversion.
+    */
+   unsigned planes;
 };
 
 struct pvr_descriptor_set_layout {
@@ -90,7 +96,8 @@ struct pvr_descriptor_set {
 
 struct pvr_push_descriptor_set {
    struct pvr_descriptor_set_layout *layout;
-   uint8_t data[PVR_MAX_PUSH_DESCRIPTORS * PVR_MAX_DESCRIPTOR_SIZE];      /* CPU-side descriptor blob */
+   uint8_t data[PVR_MAX_PUSH_DESCRIPTORS * PVR_MAX_DESCRIPTOR_SIZE *
+                PVR_MAX_PLANE_COUNT]; /* CPU-side descriptor blob */
 
    /* descriptor set record instantiated at flush time */
    struct pvr_descriptor_set instantiate_set;

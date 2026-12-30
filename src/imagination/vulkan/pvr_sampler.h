@@ -23,6 +23,9 @@
 struct pvr_sampler {
    struct vk_sampler vk;
    struct pvr_sampler_descriptor descriptor;
+
+   /** Used for the chroma planes, with the filter of the YCbCr conversion. */
+   struct pvr_sampler_descriptor chroma_descriptor;
    uint32_t border_color_table_index;
 };
 

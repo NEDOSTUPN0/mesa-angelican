@@ -185,6 +185,9 @@ typedef struct _pco_binding_data {
    /** Whether the descriptor binding is a combined image sampler. */
    bool is_img_smp;
 
+   /** Descriptors per array element: one for each plane of a YCbCr image. */
+   unsigned planes;
+
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
 

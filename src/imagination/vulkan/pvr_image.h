@@ -25,6 +25,9 @@
 
 #define PVR_MAX_PLANE_COUNT 3
 
+/* Address alignment of linear images in bytes. */
+#define PVR_LINEAR_IMAGE_ALIGNMENT 16U
+
 struct pvr_device;
 
 struct pvr_mip_level {
@@ -161,8 +164,8 @@ struct pvr_image_view {
     */
    struct pvr_image_descriptor image_state[PVR_TEXTURE_STATE_MAX_ENUM];
 
-   /* Prepacked Sampler Words with YCbCr plane addresses */
-   uint64_t sampler_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
+   /* Texture states of the planes after the first one of a YCbCr view. */
+   struct pvr_image_descriptor chroma_state[PVR_MAX_PLANE_COUNT - 1];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)

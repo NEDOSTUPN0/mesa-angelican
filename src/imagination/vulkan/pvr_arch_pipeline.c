@@ -47,7 +47,6 @@
 #include "pvr_entrypoints.h"
 #include "pvr_hw_pass.h"
 #include "pvr_macros.h"
-#include "pvr_nir_lower_ycbcr.h"
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_robustness.h"
@@ -66,6 +65,7 @@
 #include "vk_format.h"
 #include "vk_graphics_state.h"
 #include "vk_log.h"
+#include "vk_nir_convert_ycbcr.h"
 #include "vk_object.h"
 #include "vk_pipeline.h"
 #include "vk_pipeline_cache.h"
@@ -1048,7 +1048,7 @@ static VkResult pvr_compute_pipeline_compile(
    };
    NIR_PASS(_,
             nir,
-            nir_pvr_lower_ycbcr_tex,
+            nir_vk_lower_ycbcr_tex,
             lookup_ycbcr_conversion,
             &ycbcr_state);
    pco_lower_nir(pco_ctx, nir, &shader_data);
@@ -2526,6 +2526,7 @@ static void pvr_init_descriptors(pco_data *data,
 
          binding_data->is_img_smp = layout_binding->type ==
                                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+         binding_data->planes = layout_binding->planes;
 
          binding_data->is_inline_ubo = layout_binding->type ==
                                        VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
@@ -2586,7 +2587,8 @@ static void pvr_setup_descriptors(pco_data *data,
             .count =
                (layout_binding->stride * layout_binding->descriptor_count) /
                sizeof(uint32_t),
-            .stride = layout_binding->stride / sizeof(uint32_t),
+            .stride = layout_binding->stride /
+                      (MAX2(layout_binding->planes, 1) * sizeof(uint32_t)),
          };
       }
    }
@@ -3318,7 +3320,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       };
       NIR_PASS(_,
                nir_shaders[stage],
-               nir_pvr_lower_ycbcr_tex,
+               nir_vk_lower_ycbcr_tex,
                lookup_ycbcr_conversion,
                &ycbcr_state);
       pco_lower_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
