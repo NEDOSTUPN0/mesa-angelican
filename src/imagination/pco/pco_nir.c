@@ -293,6 +293,24 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
    data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
    data->fs.uses.fbfetch |= data->fs.sop_blend != PCO_SOP_BLEND_NONE;
 
+   /* The blend lowering drops the writes to fully masked attachments, so nothing
+    * else tells that the colour below has to survive.
+    */
+   bool writes_color = false;
+   for (unsigned u = 0; u < ARRAY_SIZE(data->fs.blend_opts.rt); ++u) {
+      if (data->fs.output_formats[FRAG_RESULT_DATA0 + u] == PIPE_FORMAT_NONE)
+         continue;
+
+      if (data->fs.blend_opts.rt[u].colormask)
+         writes_color = true;
+      else
+         data->fs.uses.masked_rt = true;
+   }
+
+   data->fs.uses.no_effect = !writes_color && !data->fs.uses.discard &&
+                             !data->fs.uses.depth_feedback &&
+                             !nir->info.writes_memory;
+
    data->fs.uses.sample_shading |= nir->info.fs.uses_sample_shading;
    data->fs.uses.sample_shading |= data->fs.uses.sample_locations;
 }

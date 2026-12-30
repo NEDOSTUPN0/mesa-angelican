@@ -1400,7 +1400,7 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
    else if (shader_data->fs.uses.discard)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_PUNCH_THROUGH;
-   else if (shader_data->fs.uses.fbfetch)
+   else if (shader_data->fs.uses.fbfetch || shader_data->fs.uses.masked_rt)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_TRANSLUCENT;
    else
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;
@@ -3407,7 +3407,8 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
 
    if (*fs) {
       pvr_fragment_state_save(gfx_pipeline, *fs);
-      fragment_state->is_passthrough = build_fs_passthrough;
+      fragment_state->is_passthrough =
+         build_fs_passthrough || gfx_pipeline->fs_data.fs.uses.no_effect;
 
       if (pCreateInfo->flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) {
          struct pvr_stats stats = pco_get_pvr_stats(*fs);
