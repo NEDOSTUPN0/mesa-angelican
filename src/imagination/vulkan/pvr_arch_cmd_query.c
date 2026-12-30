@@ -329,9 +329,12 @@ static void pvr_occlusion_query_begin(struct pvr_cmd_buffer *cmd_buffer,
    state->vis_reg = query;
    state->dirty.vis_test = true;
 
-   /* Add the index to the list for this render. */
+   /* Add the index to the list for this render. With multiview a query uses one
+    * index for each view. The hardware adds the results of all the views up in
+    * the first one, the others become available with a result of zero.
+    */
    for (uint32_t i = 0; i < view_count; i++) {
-      util_dynarray_append(&state->query_indices, query);
+      util_dynarray_append(&state->query_indices, query + i);
    }
 }
 
