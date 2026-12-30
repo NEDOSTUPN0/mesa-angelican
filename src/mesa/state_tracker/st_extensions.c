@@ -1217,6 +1217,19 @@ void st_init_extensions(struct pipe_screen *screen,
                              texture_mapping_compressed_fallback,
                              ARRAY_SIZE(texture_mapping_compressed_fallback),
                              PIPE_TEXTURE_2D, PIPE_BIND_SAMPLER_VIEW);
+
+   /* Sliced 3D needs 3D images of the format, which some hardware with 2D ASTC
+    * does not have. Without native ASTC the textures are decompressed.
+    */
+   if (extensions->KHR_texture_compression_astc_sliced_3d &&
+       screen->is_format_supported(screen, PIPE_FORMAT_ASTC_4x4,
+                                   PIPE_TEXTURE_2D, 1, 1,
+                                   PIPE_BIND_SAMPLER_VIEW) &&
+       !screen->is_format_supported(screen, PIPE_FORMAT_ASTC_4x4,
+                                    PIPE_TEXTURE_3D, 1, 1,
+                                    PIPE_BIND_SAMPLER_VIEW))
+      extensions->KHR_texture_compression_astc_sliced_3d = GL_FALSE;
+
    init_format_extensions(screen, extensions, vertex_mapping,
                           ARRAY_SIZE(vertex_mapping), PIPE_BUFFER,
                           PIPE_BIND_VERTEX_BUFFER);
