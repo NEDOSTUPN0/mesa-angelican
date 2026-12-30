@@ -81,6 +81,9 @@ static bool lower_tex_query_basic(nir_builder *b,
       nir_def *is_array = nir_imm_bool(b, tex->is_array);
       nir_def *is_image = nir_imm_bool(b, false);
       nir_def *lod = get_src_def(tex, nir_tex_src_lod);
+      if (!lod)
+         lod = nir_imm_int(b, 0);
+
       nir_def *size_comps = usclib_tex_state_size(b,
                                                   tex_state,
                                                   num_comps,
