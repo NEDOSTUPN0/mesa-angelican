@@ -224,14 +224,22 @@ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data)
    return progress;
 }
 
+/* Indexed by whether the values are 64-bit. */
 struct subgroup_state {
-   nir_variable *per_subgroup_var;
-   nir_variable *per_invoc_var;
+   nir_variable *per_subgroup_var[2];
+   nir_variable *per_invoc_var[2];
 };
 
 static nir_variable *
-subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
+subgroup_var(nir_shader *shader,
+             struct subgroup_state *state,
+             bool per_invoc,
+             unsigned bit_size)
 {
+   assert(bit_size == 32 || bit_size == 64);
+   const bool is_64bit = bit_size == 64;
+   const glsl_type *elem_type = glsl_uintN_t_type(bit_size);
+
    struct shader_info *info = &shader->info;
 
    unsigned num_invocations =
@@ -243,37 +251,37 @@ subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
       DIV_ROUND_UP(num_invocations, ROGUE_MAX_INSTANCES_PER_TASK);
 
    if (!per_invoc) {
-      /* Allocate a 32-bit var for each subgroup. */
-      if (!state->per_subgroup_var) {
+      /* Allocate a var for each subgroup. */
+      if (!state->per_subgroup_var[is_64bit]) {
          const glsl_type *var_type =
-            glsl_array_type(glsl_uint_type(), num_subgroups, 0);
+            glsl_array_type(elem_type, num_subgroups, 0);
 
-         state->per_subgroup_var = nir_variable_create(shader,
+         state->per_subgroup_var[is_64bit] = nir_variable_create(shader,
                                                        nir_var_mem_shared,
                                                        var_type,
                                                        "per_subgroup_var");
       }
 
-      return state->per_subgroup_var;
+      return state->per_subgroup_var[is_64bit];
    }
 
-   /* Allocate a 32-bit var for each subgroup invocation
+   /* Allocate a var for each subgroup invocation
     * aligned to the subgroup size.
     */
-   if (!state->per_invoc_var) {
+   if (!state->per_invoc_var[is_64bit]) {
       unsigned num_invocations_aligned =
          ALIGN_POT(num_invocations, ROGUE_MAX_INSTANCES_PER_TASK);
 
       const glsl_type *var_type =
-         glsl_array_type(glsl_uint_type(), num_invocations_aligned, 0);
+         glsl_array_type(elem_type, num_invocations_aligned, 0);
 
-      state->per_invoc_var = nir_variable_create(shader,
+      state->per_invoc_var[is_64bit] = nir_variable_create(shader,
                                                  nir_var_mem_shared,
                                                  var_type,
                                                  "per_invoc_var");
    }
 
-   return state->per_invoc_var;
+   return state->per_invoc_var[is_64bit];
 }
 
 static nir_def *
@@ -289,7 +297,7 @@ lower_read_invocation(nir_builder *b,
    nir_def *value = intr->src[0].ssa;
    nir_def *invoc = intr->src[1].ssa;
 
-   nir_variable *var = subgroup_var(b->shader, state, false);
+   nir_variable *var = subgroup_var(b->shader, state, false, value->bit_size);
    nir_deref_instr *deref = nir_build_deref_var(b, var);
    deref = nir_build_deref_array(b, deref, subgroup_id);
 
@@ -320,7 +328,7 @@ lower_ballot(nir_builder *b,
                    nir_load_local_invocation_index(b),
                    ROGUE_MAX_INSTANCES_PER_TASK);
 
-   nir_variable *var = subgroup_var(b->shader, state, false);
+   nir_variable *var = subgroup_var(b->shader, state, false, 32);
    nir_deref_instr *deref = nir_build_deref_var(b, var);
    deref = nir_build_deref_array(b, deref, subgroup_id);
 
@@ -450,7 +458,6 @@ lower_reduction(nir_builder *b,
    nir_def *value = intr->src[0].ssa;
 
    unsigned bit_size = value->bit_size;
-   assert(bit_size == 32);
 
    nir_op reduction_op = nir_intrinsic_reduction_op(intr);
 
@@ -471,7 +478,7 @@ lower_reduction(nir_builder *b,
    nir_def *cluster_num = nir_udiv_imm(b, invocation_id, cluster_size);
    nir_def *cluster_id = nir_umod_imm(b, invocation_id, cluster_size);
 
-   nir_variable *var = subgroup_var(b->shader, state, true);
+   nir_variable *var = subgroup_var(b->shader, state, true, bit_size);
    nir_deref_instr *deref = nir_build_deref_var(b, var);
 
    nir_def *reduction_base =
@@ -522,7 +529,9 @@ lower_reduction(nir_builder *b,
 
    /* Create accumulator. */
    nir_variable *accum_var =
-      nir_local_variable_create(b->impl, glsl_uint_type(), "reduction_accum");
+      nir_local_variable_create(b->impl,
+                                glsl_uintN_t_type(bit_size),
+                                "reduction_accum");
    nir_store_var(b, accum_var, init_val, 1);
 
    /* Perform reduction op and accumulate. */
@@ -580,7 +589,6 @@ lower_shuffle(nir_builder *b,
    nir_def *index = intr->src[1].ssa;
 
    unsigned bit_size = value->bit_size;
-   assert(bit_size == 32);
 
    nir_def *subgroup_id =
       nir_udiv_imm(b,
@@ -589,7 +597,7 @@ lower_shuffle(nir_builder *b,
 
    nir_def *invocation_id = nir_load_instance_num_pco(b);
 
-   nir_variable *var = subgroup_var(b->shader, state, true);
+   nir_variable *var = subgroup_var(b->shader, state, true, bit_size);
    nir_deref_instr *deref = nir_build_deref_var(b, var);
 
    nir_def *subgroup_base =
@@ -675,6 +683,26 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
    return true;
 }
 
+/* The values are exchanged through shared memory, 32 or 64 bits each. */
+static unsigned subgroup_bit_size(const nir_instr *instr, UNUSED void *cb_data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return 0;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan:
+   case nir_intrinsic_shuffle:
+      return intr->def.bit_size < 32 ? 32 : 0;
+
+   default:
+      return 0;
+   }
+}
+
 bool pco_nir_lower_subgroups(nir_shader *shader)
 {
    if (shader->info.internal)
@@ -683,9 +711,16 @@ bool pco_nir_lower_subgroups(nir_shader *shader)
    assert(!shader->info.api_subgroup_size ||
           shader->info.api_subgroup_size == ROGUE_MAX_INSTANCES_PER_TASK);
 
+   bool progress = false;
+   NIR_PASS(progress, shader, nir_lower_bit_size, subgroup_bit_size, NULL);
+
    struct subgroup_state state = { 0 };
-   return nir_shader_intrinsics_pass(shader,
-                                     lower_subgroup_intrinsic,
-                                     nir_metadata_none,
-                                     &state);
+   NIR_PASS(progress,
+            shader,
+            nir_shader_intrinsics_pass,
+            lower_subgroup_intrinsic,
+            nir_metadata_none,
+            &state);
+
+   return progress;
 }
