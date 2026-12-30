@@ -415,16 +415,87 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
    return nir_def_as_intrinsic(def);
 }
 
+/**
+ * \brief Works around the hardware behaviour for mirrored non power of two axes.
+ *
+ * Moves the offset into the coordinates for the affected axes.
+ *
+ * \return Mask of the axes in which the raw samples have to be swapped.
+ */
+static nir_def *lower_tex_gather_mirrored(nir_builder *b,
+                                          pco_smp_params *params,
+                                          pco_data *data)
+{
+   nir_def *axes =
+      usclib_tex_mirrored_npot_axes(b, params->tex_state, params->smp_state);
+   nir_def *coords = nir_trim_vector(b, params->coords, 2);
+   nir_def *swap[2];
+
+   data->common.uses.usclib = true;
+
+   if (params->offset) {
+      nir_def *offset = nir_trim_vector(b, params->offset, 2);
+      nir_def *offset_coords =
+         usclib_tex_offset_coords(b, params->tex_state, coords, offset);
+      nir_def *affected = nir_ine_imm(b,
+                                      nir_iand(b,
+                                               nir_vec2(b, axes, axes),
+                                               nir_imm_ivec2(b, 1, 2)),
+                                      0);
+
+      coords = nir_bcsel(b, affected, offset_coords, coords);
+      offset = nir_bcsel(b, affected, nir_imm_ivec2(b, 0, 0), offset);
+
+      for (unsigned c = 0; c < 2; ++c) {
+         params->coords = nir_vector_insert_imm(b,
+                                                params->coords,
+                                                nir_channel(b, coords, c),
+                                                c);
+         params->offset = nir_vector_insert_imm(b,
+                                                params->offset,
+                                                nir_channel(b, offset, c),
+                                                c);
+      }
+   }
+
+   /* Clamped samples are all the same, it does not matter if these are swapped.
+    */
+   for (unsigned c = 0; c < 2; ++c) {
+      nir_def *repeat = nir_f2i32(b, nir_ffloor(b, nir_channel(b, coords, c)));
+      swap[c] = nir_ishl_imm(b, nir_iand_imm(b, repeat, 1), c);
+   }
+
+   return nir_iand(b, axes, nir_ior(b, swap[0], swap[1]));
+}
+
 static nir_def *
-lower_tex_gather(nir_builder *b, nir_tex_instr *tex, nir_def *raw_data)
+lower_tex_gather(nir_builder *b,
+                 nir_tex_instr *tex,
+                 nir_def *raw_data,
+                 nir_def *swap)
 {
    assert(!nir_tex_instr_has_explicit_tg4_offsets(tex));
 
-#define TG4_SEL(sample) (((sample) * (tex->component + 1)) + tex->component)
-   unsigned swiz[] = { TG4_SEL(2), TG4_SEL(3), TG4_SEL(1), TG4_SEL(0) };
-#undef TG4_SEL
+   /* Raw samples are ordered (0,0), (1,0), (0,1), (1,1). */
+   nir_def *samples[4];
+   for (unsigned u = 0; u < ARRAY_SIZE(samples); ++u) {
+      samples[u] =
+         nir_channel(b, raw_data, u * (tex->component + 1) + tex->component);
+   }
 
-   return nir_swizzle(b, raw_data, swiz, ARRAY_SIZE(swiz));
+   if (swap) {
+      nir_def *swap_x = nir_ine_imm(b, nir_iand_imm(b, swap, 1), 0);
+      nir_def *swap_y = nir_ine_imm(b, nir_iand_imm(b, swap, 2), 0);
+      nir_def *tmp[4];
+
+      for (unsigned u = 0; u < ARRAY_SIZE(samples); ++u)
+         tmp[u] = nir_bcsel(b, swap_x, samples[u ^ 1], samples[u]);
+
+      for (unsigned u = 0; u < ARRAY_SIZE(samples); ++u)
+         samples[u] = nir_bcsel(b, swap_y, tmp[u ^ 2], tmp[u]);
+   }
+
+   return nir_vec4(b, samples[2], samples[3], samples[1], samples[0]);
 }
 
 static nir_def *lower_tex_shadow(nir_builder *b,
@@ -738,12 +809,18 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       result = &smp->def;
       break;
 
-   case nir_texop_tg4:
+   case nir_texop_tg4: {
+      nir_def *swap = NULL;
+      if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+          tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
+         swap = lower_tex_gather_mirrored(b, &params, data);
+
       params.sample_raw = true;
       params.sample_components = tex->component + 1;
       smp = pco_emit_nir_smp(b, &params);
-      result = lower_tex_gather(b, tex, &smp->def);
+      result = lower_tex_gather(b, tex, &smp->def, swap);
       break;
+   }
 
    default:
       UNREACHABLE("");

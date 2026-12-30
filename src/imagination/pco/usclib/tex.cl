@@ -104,6 +104,41 @@ usclib_tex_state_base_level(uint4 tex_state)
    return texstate_image_struct.baselevel;
 }
 
+/* Returns a mask of the axes that are mirrored and do not have a power of two
+ * size. The hardware mirrors the coordinates of these before it applies the
+ * offset, and returns raw samples in the order of the mirrored coordinates.
+ */
+uint
+usclib_tex_mirrored_npot_axes(uint4 tex_state, uint4 smp_state)
+{
+   uint32_t texstate_sampler_word0[] = {smp_state.x, smp_state.y};
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 texstate_sampler_struct;
+
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(texstate_sampler_word0, &texstate_sampler_struct);
+
+   uint3 size = usclib_tex_state_size(tex_state, 2, GLSL_SAMPLER_DIM_2D, false, false, 0);
+   uint axes = 0;
+
+   /* Only FLIP and FLIP_ONCE_THEN_CLAMP are odd among the used modes. */
+   if ((texstate_sampler_struct.addrmode_u & 1) && (size.x & (size.x - 1)))
+      axes |= 1;
+
+   if ((texstate_sampler_struct.addrmode_v & 1) && (size.y & (size.y - 1)))
+      axes |= 2;
+
+   return axes;
+}
+
+/* Adds the texel offset to the normalized coordinates. */
+float2
+usclib_tex_offset_coords(uint4 tex_state, float2 coords, int2 offset)
+{
+   uint3 size = usclib_tex_state_size(tex_state, 2, GLSL_SAMPLER_DIM_2D, false, false, 0);
+
+   return coords + (float2)((float)offset.x / (float)size.x,
+                            (float)offset.y / (float)size.y);
+}
+
 bool
 usclib_smp_state_mipfilter(uint4 smp_state)
 {
