@@ -60,7 +60,12 @@ static const nir_shader_compiler_options nir_options = {
    .lower_ffract = true,
    .lower_find_lsb = true,
    .lower_fquantize2f16 = true,
+   .lower_flrp16 = true,
    .lower_flrp32 = true,
+   .lower_extract_byte = true,
+   .lower_extract_word = true,
+   .lower_insert_byte = true,
+   .lower_insert_word = true,
    .lower_fminmax_signed_zero = true,
    .lower_fmod = true,
    .lower_fpow = true,
@@ -949,7 +954,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_scale_fdiv);
    NIR_PASS(_, nir, nir_lower_frexp);
-   NIR_PASS(_, nir, nir_lower_flrp, 32, true);
+   NIR_PASS(_, nir, nir_lower_flrp, 16 | 32, true);
 
    NIR_PASS(_, nir, nir_remove_dead_derefs);
    NIR_PASS(_, nir, nir_opt_undef);
@@ -1620,6 +1625,18 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    pco_nir_opt(ctx, nir, data, false);
 
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+
+   /* The optimizations can merge halves to 64-bit phis again. */
+   progress = false;
+   NIR_PASS(progress, nir, nir_lower_64bit_phis);
+   if (progress) {
+      NIR_PASS(_, nir, nir_lower_int64);
+      NIR_PASS(_, nir, nir_lower_pack);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_algebraic);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    /* Temporary: lower phi undefs to zero because at this stage we don't want to
     * lower *all* undefs to zero, but still want to avoid undefined behaviour...

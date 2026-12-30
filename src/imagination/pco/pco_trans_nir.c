@@ -33,6 +33,7 @@ typedef struct _trans_ctx {
    mesa_shader_stage stage; /** Shader stage. */
    enum pco_cf_node_flag flag; /** Implementation-defined control-flow flag. */
    bool ftz32b;
+   bool rtz16b;
    bool olchk;
 
    BITSET_WORD *float_types; /** NIR SSA float vars. */
@@ -3735,7 +3736,8 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
    case nir_op_f2f16_rtz:
       assert(pco_ref_get_bits(src) == 32);
 
-      roundzero = (op != nir_op_f2f16_rtne);
+      roundzero = op == nir_op_f2f16_rtz ||
+                  (op == nir_op_f2f16 && tctx->rtz16b);
       pck_fmt = PCO_PCK_FMT_F16F16;
       unpck = false;
 
@@ -4154,9 +4156,11 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    case nir_op_f2i32_rtne:
    case nir_op_f2u32:
    case nir_op_i2f32:
+   case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_i2i32:
    case nir_op_u2f32:
+   case nir_op_u2u8:
    case nir_op_u2u16:
    case nir_op_u2u32:
       instr = trans_conv(tctx, alu->op, dest, src[0]);
@@ -4648,6 +4652,8 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
       .stage = shader->stage,
       .ftz32b =
          nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 32),
+      .rtz16b =
+         nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 16),
    };
 
    if (shader->stage == MESA_SHADER_FRAGMENT)
