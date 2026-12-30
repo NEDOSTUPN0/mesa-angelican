@@ -635,11 +635,15 @@ zink_init_shader_caps(struct zink_screen *screen)
          screen->info.feats12.shaderFloat16 ||
          (screen->info.have_KHR_shader_float16_int8 &&
           screen->info.shader_float16_int8_feats.shaderFloat16);
+      /* emulated with 32 bits: only adds conversions to mediump code */
+      if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA)
+         caps->fp16 = false;
       caps->fp16_no_denorms = caps->fp16 && !screen->info.props12.shaderDenormPreserveFloat16
          && screen->info.props12.shaderDenormFlushToZeroFloat16;
       caps->glsl_16bit_load_dst = true;
 
-      caps->int16 = screen->info.feats.features.shaderInt16;
+      caps->int16 = screen->info.feats.features.shaderInt16 &&
+                    zink_driverid(screen) != VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA;
 
       caps->max_texture_samplers =
       caps->max_sampler_views =
