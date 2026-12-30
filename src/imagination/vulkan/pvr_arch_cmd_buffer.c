@@ -7608,11 +7608,31 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
    struct pvr_device_info *const dev_info =
       &cmd_buffer->device->pdevice->dev_info;
 
-   if (ispctl->dbenable &&
-       (BITSET_TEST(dynamic_state->dirty,
-                    MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS) ||
-        cmd_buffer->depth_bias_array.size == 0)) {
-      struct pvr_depth_bias_state depth_bias = {
+   struct pvr_depth_bias_state depth_bias = { 0 };
+   const bool first = cmd_buffer->scissor_array.size == 0;
+   bool depth_bias_changed;
+
+   /* Nothing is rasterized without the scissor. */
+   if (!ispctl->scenable)
+      return;
+
+   /* The two tables always grow together and are addressed with the same index:
+    * a tile with more than a few scissor indices and an unchanging depth bias
+    * index locks up the GPU (seen on GE8320), even if the depth bias is not
+    * enabled.
+    */
+   assert(util_dynarray_num_elements(&cmd_buffer->scissor_array,
+                                     struct pvr_scissor_words) ==
+          util_dynarray_num_elements(&cmd_buffer->depth_bias_array,
+                                     struct pvr_depth_bias_state));
+
+   if (!first) {
+      depth_bias = *util_dynarray_top_ptr(&cmd_buffer->depth_bias_array,
+                                          struct pvr_depth_bias_state);
+   }
+
+   if (ispctl->dbenable) {
+      const struct pvr_depth_bias_state new_depth_bias = {
          .constant_factor = pvr_calculate_final_depth_bias_contant_factor(
             dev_info,
             cmd_buffer->state.depth_format,
@@ -7621,104 +7641,104 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
          .clamp = dynamic_state->rs.depth_bias.clamp,
       };
 
-      ppp_state->depthbias_scissor_indices.depthbias_index =
-         util_dynarray_num_elements(&cmd_buffer->depth_bias_array,
-                                    __typeof__(depth_bias));
-
-      util_dynarray_append(&cmd_buffer->depth_bias_array, depth_bias);
-
-      header->pres_ispctl_dbsc = true;
+      depth_bias_changed =
+         memcmp(&depth_bias, &new_depth_bias, sizeof(depth_bias)) != 0;
+      depth_bias = new_depth_bias;
+   } else {
+      depth_bias_changed = false;
    }
 
-   if (ispctl->scenable) {
-      const uint32_t region_clip_align_size =
-         pvr_get_geom_region_clip_align_size(dev_info);
-      const VkViewport *const viewport = &dynamic_state->vp.viewports[0];
-      const VkRect2D *const scissor = &dynamic_state->vp.scissors[0];
-      struct pvr_scissor_words scissor_words;
-      VkRect2D overlap_rect;
-      uint32_t height;
-      uint32_t width;
-      uint32_t x;
-      uint32_t y;
+   const uint32_t region_clip_align_size =
+      pvr_get_geom_region_clip_align_size(dev_info);
+   const VkViewport *const viewport = &dynamic_state->vp.viewports[0];
+   const VkRect2D *const scissor = &dynamic_state->vp.scissors[0];
+   struct pvr_scissor_words scissor_words;
+   VkRect2D overlap_rect;
+   uint32_t height;
+   uint32_t width;
+   uint32_t x;
+   uint32_t y;
 
-      /* For region clip. */
-      uint32_t bottom;
-      uint32_t right;
-      uint32_t left;
-      uint32_t top;
+   /* For region clip. */
+   uint32_t bottom;
+   uint32_t right;
+   uint32_t left;
+   uint32_t top;
 
-      /* We don't support multiple viewport calculations. */
-      assert(dynamic_state->vp.viewport_count == 1);
-      /* We don't support multiple scissor calculations. */
-      assert(dynamic_state->vp.scissor_count == 1);
+   /* We don't support multiple viewport calculations. */
+   assert(dynamic_state->vp.viewport_count == 1);
+   /* We don't support multiple scissor calculations. */
+   assert(dynamic_state->vp.scissor_count == 1);
 
-      pvr_get_viewport_scissor_overlap(viewport, scissor, &overlap_rect);
+   pvr_get_viewport_scissor_overlap(viewport, scissor, &overlap_rect);
 
-      x = overlap_rect.offset.x;
-      y = overlap_rect.offset.y;
-      width = overlap_rect.extent.width;
-      height = overlap_rect.extent.height;
+   x = overlap_rect.offset.x;
+   y = overlap_rect.offset.y;
+   width = overlap_rect.extent.width;
+   height = overlap_rect.extent.height;
 
-      pvr_csb_pack (&scissor_words.w0, IPF_SCISSOR_WORD_0, word0) {
-         word0.scw0_xmax = x + width;
-         word0.scw0_xmin = x;
-      }
-
-      pvr_csb_pack (&scissor_words.w1, IPF_SCISSOR_WORD_1, word1) {
-         word1.scw1_ymax = y + height;
-         word1.scw1_ymin = y;
-      }
-
-      if (cmd_buffer->scissor_array.size &&
-          cmd_buffer->scissor_words.w0 == scissor_words.w0 &&
-          cmd_buffer->scissor_words.w1 == scissor_words.w1) {
-         return;
-      }
-
-      cmd_buffer->scissor_words = scissor_words;
-
-      /* Calculate region clip. */
-
-      left = x / region_clip_align_size;
-      top = y / region_clip_align_size;
-
-      /* We prevent right=-1 with the multiplication. */
-      /* TODO: Is there a better way of doing this? */
-      if ((x + width) != 0U)
-         right = DIV_ROUND_UP(x + width, region_clip_align_size) - 1;
-      else
-         right = 0;
-
-      if ((y + height) != 0U)
-         bottom = DIV_ROUND_UP(y + height, region_clip_align_size) - 1;
-      else
-         bottom = 0U;
-
-      /* Setup region clip to clip everything outside what was calculated. */
-
-      /* FIXME: Should we mask to prevent writing over other words? */
-      pvr_csb_pack (&ppp_state->region_clipping.word0, TA_REGION_CLIP0, word0) {
-         word0.right = right;
-         word0.left = left;
-         word0.mode = ROGUE_TA_REGION_CLIP_MODE_OUTSIDE;
-      }
-
-      pvr_csb_pack (&ppp_state->region_clipping.word1, TA_REGION_CLIP1, word1) {
-         word1.bottom = bottom;
-         word1.top = top;
-      }
-
-      ppp_state->depthbias_scissor_indices.scissor_index =
-         util_dynarray_num_elements(&cmd_buffer->scissor_array,
-                                    struct pvr_scissor_words);
-
-      util_dynarray_append(&cmd_buffer->scissor_array,
-                           cmd_buffer->scissor_words);
-
-      header->pres_ispctl_dbsc = true;
-      header->pres_region_clip = true;
+   pvr_csb_pack (&scissor_words.w0, IPF_SCISSOR_WORD_0, word0) {
+      word0.scw0_xmax = x + width;
+      word0.scw0_xmin = x;
    }
+
+   pvr_csb_pack (&scissor_words.w1, IPF_SCISSOR_WORD_1, word1) {
+      word1.scw1_ymax = y + height;
+      word1.scw1_ymin = y;
+   }
+
+   if (!first && !depth_bias_changed &&
+       cmd_buffer->scissor_words.w0 == scissor_words.w0 &&
+       cmd_buffer->scissor_words.w1 == scissor_words.w1) {
+      return;
+   }
+
+   cmd_buffer->scissor_words = scissor_words;
+
+   /* Calculate region clip. */
+
+   left = x / region_clip_align_size;
+   top = y / region_clip_align_size;
+
+   /* We prevent right=-1 with the multiplication. */
+   /* TODO: Is there a better way of doing this? */
+   if ((x + width) != 0U)
+      right = DIV_ROUND_UP(x + width, region_clip_align_size) - 1;
+   else
+      right = 0;
+
+   if ((y + height) != 0U)
+      bottom = DIV_ROUND_UP(y + height, region_clip_align_size) - 1;
+   else
+      bottom = 0U;
+
+   /* Setup region clip to clip everything outside what was calculated. */
+
+   /* FIXME: Should we mask to prevent writing over other words? */
+   pvr_csb_pack (&ppp_state->region_clipping.word0, TA_REGION_CLIP0, word0) {
+      word0.right = right;
+      word0.left = left;
+      word0.mode = ROGUE_TA_REGION_CLIP_MODE_OUTSIDE;
+   }
+
+   pvr_csb_pack (&ppp_state->region_clipping.word1, TA_REGION_CLIP1, word1) {
+      word1.bottom = bottom;
+      word1.top = top;
+   }
+
+   ppp_state->depthbias_scissor_indices.scissor_index =
+      util_dynarray_num_elements(&cmd_buffer->scissor_array,
+                                 struct pvr_scissor_words);
+
+   ppp_state->depthbias_scissor_indices.depthbias_index =
+      ppp_state->depthbias_scissor_indices.scissor_index;
+
+   util_dynarray_append(&cmd_buffer->scissor_array,
+                        cmd_buffer->scissor_words);
+   util_dynarray_append(&cmd_buffer->depth_bias_array, depth_bias);
+
+   header->pres_ispctl_dbsc = true;
+   header->pres_region_clip = true;
 }
 
 static void
@@ -9975,7 +9995,7 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
                                  &sec_cmd_buffer->scissor_array);
 
    BITSET_SET(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
-   cmd_buffer->scissor_words = (struct pvr_scissor_words){ 0 };
+   cmd_buffer->scissor_words = (struct pvr_scissor_words){ ~0U, ~0U };
 
    return VK_SUCCESS;
 }
