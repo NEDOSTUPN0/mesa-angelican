@@ -1362,7 +1362,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             pdest->val = val - ctx->allocable_temps;
             vtxins = MAX2(vtxins, dest_temps - ctx->allocable_temps);
          } else {
-            temps = MAX2(temps, dest_temps);
+            temps = MAX2(temps, dest_temps + ctx->temp_alloc_offset);
          }
       }
 
