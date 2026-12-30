@@ -431,25 +431,25 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
       return false;
    }
 
-   /* sopconv(mul) factors: only S1 (the B factor) is restricted to two bank
-    * bits; keep it in a temp, everything else may come from shared regs.
+   /* sopconv(mul) factors: S1 (the B factor) only has two bank bits, which is
+    * not enough for shared registers. The texture is in temps.
     */
-   if (to_instr->op == PCO_OP_SOPCONVMUL) {
-      if (pco_ref_has_mods_set(*from) || !pco_ref_is_reg(*from) ||
-          pco_ref_get_reg_class(*from) != PCO_REG_CLASS_SHARED ||
-          to_src_index == 0 || to_src_index == 3)
+   if (to_instr->op == PCO_OP_SOPCONV || to_instr->op == PCO_OP_SOPCONVMUL) {
+      const bool is_mul = to_instr->op == PCO_OP_SOPCONVMUL;
+      const unsigned blue = is_mul ? 3 : 2;
+
+      if (pco_ref_has_mods_set(*from) || (is_mul && to_src_index == 0))
          return false;
-   } else if (to_instr->op == PCO_OP_SOPCONV &&
-              !pco_ref_has_mods_set(*from) &&
-              (pco_ref_is_ssa(*from) ||
-               (pco_ref_is_reg(*from) &&
-                pco_ref_get_reg_class(*from) == PCO_REG_CLASS_CONST))) {
-      return true;
-   } else if (to_instr->op == PCO_OP_SOPCONV) {
-      if (pco_ref_has_mods_set(*from) || !pco_ref_is_reg(*from) ||
-          pco_ref_get_reg_class(*from) != PCO_REG_CLASS_SHARED ||
-          to_src_index == 2)
+
+      if (pco_ref_is_ssa(*from))
+         return true;
+
+      if (!pco_ref_is_reg(*from))
          return false;
+
+      return pco_ref_get_reg_class(*from) == PCO_REG_CLASS_CONST ||
+             (pco_ref_get_reg_class(*from) == PCO_REG_CLASS_SHARED &&
+              to_src_index != blue);
    } else if (to_instr->op == PCO_OP_SOPBLEND ||
               to_instr->op == PCO_OP_SOPPCK) {
       return false;

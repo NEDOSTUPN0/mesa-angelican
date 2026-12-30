@@ -296,7 +296,7 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
 
    data->fs.uses.fbfetch = nir->info.fs.uses_fbfetch_output;
    data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
-   data->fs.uses.fbfetch |= data->fs.sop_blend != PCO_SOP_BLEND_NONE;
+   data->fs.uses.fbfetch |= data->fs.sop_blend == PCO_SOP_BLEND_PREMUL_OVER;
 
    /* The blend lowering drops the writes to fully masked attachments, and shaders
     * do not have to write all of them, so nothing else tells that the colour
@@ -307,10 +307,13 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
       if (data->fs.output_formats[FRAG_RESULT_DATA0 + u] == PIPE_FORMAT_NONE)
          continue;
 
+      /* The F16SOP modes have their own store intrinsics for RT0. */
+      const bool is_sop = !u && data->fs.sop_blend != PCO_SOP_BLEND_NONE;
+
       if (data->fs.blend_opts.rt[u].colormask &&
-          (nir->info.outputs_written &
-           (BITFIELD64_BIT(FRAG_RESULT_DATA0 + u) |
-            BITFIELD64_BIT(FRAG_RESULT_COLOR))))
+          (is_sop || (nir->info.outputs_written &
+                      (BITFIELD64_BIT(FRAG_RESULT_DATA0 + u) |
+                       BITFIELD64_BIT(FRAG_RESULT_COLOR)))))
          writes_color = true;
       else
          data->fs.uses.masked_rt = true;
@@ -1540,6 +1543,15 @@ static bool pco_nir_lower_non_uniform_access(nir_shader *nir, pco_data *data)
    return true;
 }
 
+/* src + dst * dst_factor */
+static bool is_blend_channel(const nir_lower_blend_channel *channel,
+                             enum pipe_blendfactor dst_factor)
+{
+   return channel->func == PIPE_BLEND_ADD &&
+          channel->src_factor == PIPE_BLENDFACTOR_ONE &&
+          channel->dst_factor == dst_factor;
+}
+
 /**
  * \brief Picks an F16SOP blend mode for RT0, or PCO_SOP_BLEND_NONE.
  *
@@ -1588,13 +1600,16 @@ static enum pco_sop_blend sop_blend_mode(nir_shader *nir, const pco_fs_data *fs)
        format != PIPE_FORMAT_B8G8R8A8_UNORM)
       SOP_FAIL(2);
 
-   const nir_lower_blend_channel premul_over = {
-      .func = PIPE_BLEND_ADD,
-      .src_factor = PIPE_BLENDFACTOR_ONE,
-      .dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
-   };
-   if (memcmp(&rt->rgb, &premul_over, sizeof(premul_over)) ||
-       memcmp(&rt->alpha, &premul_over, sizeof(premul_over)))
+   enum pco_sop_blend mode;
+
+   /* Compare the fields: the structures have padding. */
+   if (is_blend_channel(&rt->rgb, PIPE_BLENDFACTOR_INV_SRC_ALPHA) &&
+       is_blend_channel(&rt->alpha, PIPE_BLENDFACTOR_INV_SRC_ALPHA))
+      mode = PCO_SOP_BLEND_PREMUL_OVER;
+   else if (is_blend_channel(&rt->rgb, PIPE_BLENDFACTOR_ZERO) &&
+            is_blend_channel(&rt->alpha, PIPE_BLENDFACTOR_ZERO))
+      mode = PCO_SOP_BLEND_REPLACE;
+   else
       SOP_FAIL(3);
 
    for (unsigned u = 1; u < ARRAY_SIZE(fs->output_formats) - FRAG_RESULT_DATA0;
@@ -1653,7 +1668,7 @@ static enum pco_sop_blend sop_blend_mode(nir_shader *nir, const pco_fs_data *fs)
    if (color_stores != 1 || !last_block_store)
       SOP_FAIL(8);
 
-   return PCO_SOP_BLEND_PREMUL_OVER;
+   return mode;
 #undef SOP_FAIL
 }
 
@@ -1869,6 +1884,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (!internal)
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out,
                   !data->fs.skip.sample_check);
+      if (data->fs.sop_blend != PCO_SOP_BLEND_NONE) {
+         /* The pattern matching looks at all uses of the texture samples. */
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);

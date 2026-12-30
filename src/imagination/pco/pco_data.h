@@ -73,6 +73,7 @@ enum pco_front_face_op {
 enum pco_sop_blend {
    PCO_SOP_BLEND_NONE = 0,
    PCO_SOP_BLEND_PREMUL_OVER, /* src ONE, dst ONE_MINUS_SRC_ALPHA, ADD */
+   PCO_SOP_BLEND_REPLACE, /* no blending; only used for texture * factors */
 };
 
 typedef struct _pco_fs_data {

@@ -18,6 +18,7 @@
 #include "nir_xfb_info.h"
 #include "pvr_iface.h"
 #include "pco.h"
+#include <math.h>
 #include <stdlib.h>
 #include "pco_builder.h"
 #include "pco_internal.h"
@@ -309,11 +310,38 @@ static inline bool is_processed(nir_intrinsic_instr *intr)
    return nir_alu_type_get_base_type(type) == nir_type_invalid;
 }
 
+/* Stores to unused render targets are going to be removed. */
+static bool is_color_store_use(const struct pfo_state *state,
+                               const nir_src *use,
+                               const nir_intrinsic_instr *store)
+{
+   if (nir_src_is_if(use))
+      return false;
+
+   const nir_instr *instr = nir_src_use_instr((nir_src *)use);
+   if (instr == &store->instr)
+      return true;
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   const gl_frag_result location = nir_intrinsic_io_semantics(intr).location;
+   return location >= FRAG_RESULT_DATA0 &&
+          state->fs->output_formats[location] == PIPE_FORMAT_NONE;
+}
+
 /**
  * \brief Matches colour = smp(...).rgba * (r, g, b, a) for the F16SOP
- * multiply-convert. Returns the smp intrinsic and the four factors.
+ * multiply-convert. Returns the smp intrinsic and the four factors, which are
+ * undefined scalars (no def) for the components that aren't multiplied.
  */
-static nir_intrinsic_instr *match_sop_texmul(nir_def *input,
+static nir_intrinsic_instr *match_sop_texmul(const struct pfo_state *state,
+                                             nir_intrinsic_instr *store,
+                                             nir_def *input,
                                              nir_scalar factors[4])
 {
    static int disabled = -1;
@@ -323,10 +351,30 @@ static nir_intrinsic_instr *match_sop_texmul(nir_def *input,
       return NULL;
 
    nir_intrinsic_instr *smp = NULL;
-   nir_instr *fmuls[4];
+   nir_instr *users[4] = { 0 };
 
    for (unsigned c = 0; c < 4; ++c) {
       nir_scalar s = nir_scalar_resolved(input, c);
+
+      if (s.comp == c && nir_scalar_is_intrinsic(s) &&
+          nir_scalar_intrinsic_op(s) == nir_intrinsic_smp_pco) {
+         nir_intrinsic_instr *intr = nir_def_as_intrinsic(s.def);
+         if (smp && smp != intr)
+            return NULL;
+
+         smp = intr;
+         factors[c] = (nir_scalar){ 0 };
+
+         /* The colour itself reads the sample; it must not go elsewhere. */
+         nir_foreach_use_including_if (use, input) {
+            if (!is_color_store_use(state, use, store))
+               return NULL;
+         }
+
+         users[c] = nir_def_instr(input);
+         continue;
+      }
+
       if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul)
          return NULL;
 
@@ -347,13 +395,21 @@ static nir_intrinsic_instr *match_sop_texmul(nir_def *input,
          factors[c] = nir_scalar_chase_alu_src(s, !k);
          if (factors[c].def->bit_size != 32)
             return NULL;
+
+         /* The factors are converted to F16, which flushes denorms. */
+         if (nir_scalar_is_const(factors[c])) {
+            const float factor = fabsf(nir_scalar_as_float(factors[c]));
+            if (factor != 0.0f && !(factor >= 0x1p-14f && factor <= 65504.0f))
+               return NULL;
+         }
+
          found = true;
       }
 
       if (!found)
          return NULL;
 
-      fmuls[c] = &alu->instr;
+      users[c] = &alu->instr;
    }
 
    if (smp->def.num_components != 4 || smp->def.bit_size != 32)
@@ -363,16 +419,16 @@ static nir_intrinsic_instr *match_sop_texmul(nir_def *input,
    if (flags.integer || flags.wrt || flags.f16)
       return NULL;
 
-   /* The smp result must not be used by anything but the multiplies. */
+   /* The smp result must not be used by anything else. */
    nir_foreach_use_including_if (use, &smp->def) {
       if (nir_src_is_if(use))
          return NULL;
 
       nir_instr *parent = nir_src_use_instr(use);
-      bool is_fmul = false;
+      bool is_user = input == &smp->def;
       for (unsigned c = 0; c < 4; ++c)
-         is_fmul |= parent == fmuls[c];
-      if (!is_fmul)
+         is_user |= parent == users[c];
+      if (!is_user)
          return NULL;
    }
 
@@ -417,7 +473,7 @@ static bool lower_pfo_store(nir_builder *b,
       assert(format == PIPE_FORMAT_R8G8B8A8_UNORM);
 
       nir_scalar factors[4];
-      nir_intrinsic_instr *smp = match_sop_texmul(input, factors);
+      nir_intrinsic_instr *smp = match_sop_texmul(state, intr, input, factors);
       if (smp) {
          pco_smp_flags flags = { ._ = nir_intrinsic_smp_flags_pco(smp) };
          flags.f16 = true;
@@ -425,7 +481,8 @@ static bool lower_pfo_store(nir_builder *b,
 
          nir_def *f[4];
          for (unsigned c = 0; c < 4; ++c)
-            f[c] = nir_mov_scalar(b, factors[c]);
+            f[c] = factors[c].def ? nir_mov_scalar(b, factors[c])
+                                  : nir_imm_float(b, 1.0f);
 
          nir_sop_blend_texmul_pco(b,
                                   &smp->def,
@@ -442,12 +499,14 @@ static bool lower_pfo_store(nir_builder *b,
       /* No fsat: the F16SOP conversion saturates its inputs to [0, 1]
        * (verified with tools/pvr/clamptest.c).
        */
-      nir_sop_blend_pco(b,
-                        input,
-                        .base = state->fs->sop_blend,
-                        .io_semantics = io_semantics);
-      nir_instr_remove(&intr->instr);
-      return true;
+      if (state->fs->sop_blend != PCO_SOP_BLEND_REPLACE) {
+         nir_sop_blend_pco(b,
+                           input,
+                           .base = state->fs->sop_blend,
+                           .io_semantics = io_semantics);
+         nir_instr_remove(&intr->instr);
+         return true;
+      }
    }
 
    nir_alu_type src_type = nir_intrinsic_src_type(intr);

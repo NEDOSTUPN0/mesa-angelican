@@ -2609,6 +2609,32 @@ static bool is_only_fs_output(trans_ctx *tctx, nir_def *def)
 }
 
 /**
+ * \brief Writes two registers of F16 pairs as U8888.
+ *
+ * \param[in] tctx Translation context.
+ * \param[in] dest Destination.
+ * \param[in] f16 The registers.
+ * \param[in] rg Index of the register with red and green.
+ * \param[in] olchk Whether to do the overlap check.
+ * \return The PCO instruction.
+ */
+static pco_instr *trans_soppck(trans_ctx *tctx,
+                               pco_ref dest,
+                               pco_ref f16,
+                               unsigned rg,
+                               bool olchk)
+{
+   pco_ref half[2];
+
+   for (unsigned u = 0; u < 2; u++) {
+      half[u] = pco_ref_new_ssa32(tctx->func);
+      pco_comp(&tctx->b, half[u], f16, pco_ref_val16(u));
+   }
+
+   return pco_soppck(&tctx->b, dest, half[rg], half[!rg], .olchk = olchk);
+}
+
+/**
  * \brief Packs a colour to U8888 with the F16SOP unit.
  *
  * Two instruction groups and no constraints on the sources, instead of four
@@ -2631,7 +2657,8 @@ static pco_instr *trans_sop_pck(trans_ctx *tctx, pco_ref dest, pco_ref src)
 
    pco_sopconv(&tctx->b, f16, chan[0], chan[1], chan[2], chan[3]);
 
-   return pco_soppck(&tctx->b, dest, f16);
+   /* sopconv writes blue and alpha to the first register. */
+   return trans_soppck(tctx, dest, f16, 1, false);
 }
 
 /**
@@ -2724,13 +2751,28 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_sop_blend_texmul_pco: {
       gl_frag_result location = nir_intrinsic_io_semantics(intr).location;
       const pco_range *range = &tctx->shader->data.fs.outputs[location];
+      const bool replace = nir_intrinsic_base(intr) == PCO_SOP_BLEND_REPLACE;
       assert(range->count == 1);
-      assert(nir_intrinsic_base(intr) == PCO_SOP_BLEND_PREMUL_OVER);
+
+      bool is_copy = true;
+      for (unsigned c = 0; c < 4; c++) {
+         is_copy &= nir_src_is_const(intr->src[c + 1]) &&
+                    nir_src_as_float(intr->src[c + 1]) == 1.0;
+      }
 
       pco_ref pixout = pco_ref_hwreg(range->start, PCO_REG_CLASS_PIXOUT);
-      pco_ref f16 = pco_ref_new_ssa(tctx->func, 32, 2);
-      pco_sopconvmul(&tctx->b, f16, src[0], src[1], src[2], src[3], src[4]);
-      instr = pco_sopblend(&tctx->b, pixout, f16, .olchk = tctx->olchk);
+      pco_ref f16;
+      if (replace && is_copy) {
+         f16 = src[0];
+      } else {
+         f16 = pco_ref_new_ssa(tctx->func, 32, 2);
+         pco_sopconvmul(&tctx->b, f16, src[0], src[1], src[2], src[3], src[4]);
+      }
+
+      if (replace)
+         instr = trans_soppck(tctx, pixout, f16, is_copy ? 0 : 1, tctx->olchk);
+      else
+         instr = pco_sopblend(&tctx->b, pixout, f16, .olchk = tctx->olchk);
       break;
    }
 

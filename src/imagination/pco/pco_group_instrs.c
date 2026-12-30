@@ -214,7 +214,7 @@ static const uint8_t sop_blend_premul_over[PCO_SOP_INSTR_BYTES] = {
    0xb9, 0xc0, 0x00, 0x0f, 0xa3, 0xb4, 0x00,
 };
 
-/* soppck: S0 = W1, S1 = W0 of sopconv -> W0 = U8888. */
+/* soppck: S0 = RG, S1 = BA (F16 pairs) -> W0 = U8888. */
 static const uint8_t sop_pck_u8888[PCO_SOP_INSTR_BYTES] = {
    0x94, 0x99, 0x99, 0x0f, 0x06, 0x4f, 0xa0,
    0xb1, 0x00, 0x00, 0x00, 0x99, 0x99, 0xf0,
@@ -283,11 +283,8 @@ static void pco_map_sop_igrp(pco_igrp *igrp, pco_instr *instr)
       igrp->variant.hdr = PCO_IGRP_HDR_MAIN_BRIEF;
       igrp->variant.iss = PCO_ISS_NONE;
    } else if (instr->op == PCO_OP_SOPPCK) {
-      assert(pco_ref_get_chans(src) == 2);
-      src = pco_ref_chans(src, 1);
-
-      igrp->srcs.s[0] = pco_ref_offset(src, 1);
-      igrp->srcs.s[1] = src;
+      igrp->srcs.s[0] = src;
+      igrp->srcs.s[1] = instr->src[1];
       igrp->dests.w[0] = dest;
 
       igrp->sop = sop_pck_u8888;
