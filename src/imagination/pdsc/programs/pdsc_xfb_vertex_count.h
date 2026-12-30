@@ -28,21 +28,58 @@ pdsc_xfb_vertex_count_gen(void *mem_ctx, enum pdsc_feature features)
    ALLOC_CONST32(p,
                  first_instance,
                  PVR_XFB_VERTEX_COUNT_PATCH_ID_FIRST_INSTANCE);
+   /* Loads have to be aligned to 128 bits, but counters only to 32 bits. The
+    * factor of the dword with the counter is one, the other ones are zero.
+    */
+   ALLOC_CONST32(p,
+                 counter_select0,
+                 PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT0);
+   ALLOC_CONST32(p,
+                 counter_select1,
+                 PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT1);
+   ALLOC_CONST32(p,
+                 counter_select2,
+                 PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT2);
+   ALLOC_CONST32(p,
+                 counter_select3,
+                 PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT3);
 
    ALLOC_TEMP64(p, tzero);
    pdsc_limm(p, pdsc_ref_lo32(tzero), pdsc_ref_imm(0));
    pdsc_limm(p, pdsc_ref_hi32(tzero), pdsc_ref_imm(0));
 
-   ALLOC_TEMP64_ARRAY(p, counter_buffer_value, 1);
+   ALLOC_TEMP64_ARRAY(p, counter_buffer_values, 2);
+   ALLOC_TEMP64(p, counter_buffer_value);
    ALLOC_TEMP32_ARRAY(p, draw_params, 4);
    ALLOC_TEMP64(p, working_temp);
 
    pdsc_ld(p,
-           counter_buffer_value,
+           counter_buffer_values,
            PVR_XFB_VERTEX_COUNT_REF_ID_COUNTER_BUFFER_LD_DEST,
            PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_BUFFER_LD_SRC0,
            false);
    pdsc_wdf(p);
+
+   pdsc_mad(p,
+            counter_buffer_value,
+            pdsc_ref_lo32(pdsc_ref_elem64(counter_buffer_values, 0)),
+            counter_select0,
+            tzero);
+   pdsc_mad(p,
+            counter_buffer_value,
+            pdsc_ref_hi32(pdsc_ref_elem64(counter_buffer_values, 0)),
+            counter_select1,
+            counter_buffer_value);
+   pdsc_mad(p,
+            counter_buffer_value,
+            pdsc_ref_lo32(pdsc_ref_elem64(counter_buffer_values, 1)),
+            counter_select2,
+            counter_buffer_value);
+   pdsc_mad(p,
+            counter_buffer_value,
+            pdsc_ref_hi32(pdsc_ref_elem64(counter_buffer_values, 1)),
+            counter_select3,
+            counter_buffer_value);
 
    pdsc_cmp(p, tzero, counter_offset, .cop = PDSC_COP_NE);
    pdsc_setc(p, PDSC_PRED_P0);

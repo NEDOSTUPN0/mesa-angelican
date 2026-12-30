@@ -9842,8 +9842,8 @@ pvr_update_indirect_draw_byte_count_ext(struct pvr_cmd_buffer *cmd_buffer,
       .dest = pdsc_load_ref(*draw_program,
                             PVR_XFB_VERTEX_COUNT_REF_ID_COUNTER_BUFFER_LD_DEST),
       .cmode = PDSC_CMODE_LD_CACHED,
-      .count8 = 1, /* the 64-bit byte counter */
-      .srcadd = input.data.counter_buffer_addr.addr,
+      .count8 = 2,
+      .srcadd = input.data.counter_buffer_addr.addr & ~0xfULL,
    };
 
    struct pdsc_st32_src0 output_count_buffer_st_src0 = {
@@ -9858,6 +9858,9 @@ pvr_update_indirect_draw_byte_count_ext(struct pvr_cmd_buffer *cmd_buffer,
          PVR_XFB_VERTEX_COUNT_REF_ID_OUTPUT_COUNT_BUFFER_ST_SRC0),
       .dstadd = input.data.output_count_buffer_addr.addr,
    };
+
+   const uint32_t counter_dword =
+      (input.data.counter_buffer_addr.addr >> 2) % 4;
 
    pdsc_patch patches[] = {
       { .patch_id = PVR_XFB_VERTEX_COUNT_PATCH_ID_NEGATIVE_COUNTER_OFFSET,
@@ -9874,6 +9877,14 @@ pvr_update_indirect_draw_byte_count_ext(struct pvr_cmd_buffer *cmd_buffer,
         .value = input.instance_count },
       { .patch_id = PVR_XFB_VERTEX_COUNT_PATCH_ID_FIRST_INSTANCE,
         .value = input.first_instance },
+      { .patch_id = PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT0,
+        .value = counter_dword == 0 },
+      { .patch_id = PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT1,
+        .value = counter_dword == 1 },
+      { .patch_id = PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT2,
+        .value = counter_dword == 2 },
+      { .patch_id = PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT3,
+        .value = counter_dword == 3 },
       { .patch_id = PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_BUFFER_LD_SRC0,
         .value = pdsc_ld64_src0_pack(*draw_program, &counter_buffer_ld_src0) },
       { .patch_id = PVR_XFB_VERTEX_COUNT_PATCH_ID_OUTPUT_COUNT_BUFFER_ST_SRC0,

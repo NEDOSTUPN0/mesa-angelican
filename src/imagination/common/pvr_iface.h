@@ -295,6 +295,12 @@ enum pvr_xfb_vertex_count_patch_id {
    /** Patch ID for first instance */
    PVR_XFB_VERTEX_COUNT_PATCH_ID_FIRST_INSTANCE,
 
+   /** Patch IDs for the factors which select a dword of the counter load */
+   PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT0,
+   PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT1,
+   PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT2,
+   PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_SELECT3,
+
    /** Patch ID for counter buffer load source 0 */
    PVR_XFB_VERTEX_COUNT_PATCH_ID_COUNTER_BUFFER_LD_SRC0,
 
