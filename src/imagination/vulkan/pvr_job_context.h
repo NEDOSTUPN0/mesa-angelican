@@ -148,6 +148,11 @@ struct pvr_transfer_ctx {
 
    struct pvr_transfer_frag_store frag_store;
 
+   /* Work area, allocated by the first job. Too large for the stack, threads
+    * only have 128 KiB by default with some C libraries.
+    */
+   struct pvr_transfer_submit *submit;
+
    struct pvr_suballoc_bo *usc_eot_bos[PVR_TRANSFER_MAX_RENDER_TARGETS];
    unsigned usc_eot_usc_temps[PVR_TRANSFER_MAX_RENDER_TARGETS];
 

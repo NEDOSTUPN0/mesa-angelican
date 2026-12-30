@@ -6051,12 +6051,23 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
 {
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
-   struct pvr_transfer_submit submit;
+   struct pvr_transfer_submit *submit = ctx->submit;
    bool finished = false;
    uint32_t pass = 0U;
    VkResult result;
 
-   submit.prep_count = 0U;
+   if (!submit) {
+      submit = vk_alloc(&ctx->device->vk.alloc,
+                        sizeof(*submit),
+                        8U,
+                        VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!submit)
+         return vk_error(ctx->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      ctx->submit = submit;
+   }
+
+   submit->prep_count = 0U;
 
    /* Transfer queue might decide to do a blit in multiple passes. When the
     * prepare doesn't set the finished flag this code will keep calling the
@@ -6080,7 +6091,7 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
 
    while (!finished) {
       prev_prep_data = prep_data;
-      prep_data = &submit.prep_array[submit.prep_count++];
+      prep_data = &submit->prep_array[submit->prep_count++];
 
       /* Clear down the memory before we write to this prep. */
       memset(prep_data, 0U, sizeof(*prep_data));
@@ -6106,17 +6117,17 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
          return result;
 
       /* Submit if we have finished the blit or if we are out of prepares. */
-      if (finished || submit.prep_count == ARRAY_SIZE(submit.prep_array)) {
+      if (finished || submit->prep_count == ARRAY_SIZE(submit->prep_array)) {
          result = pvr_submit_transfer(ctx,
-                                      &submit,
+                                      submit,
                                       wait,
                                       finished ? signal_sync : NULL);
          if (result != VK_SUCCESS)
             return result;
 
          /* Check if we need to reset prep_count. */
-         if (submit.prep_count == ARRAY_SIZE(submit.prep_array))
-            submit.prep_count = 0U;
+         if (submit->prep_count == ARRAY_SIZE(submit->prep_array))
+            submit->prep_count = 0U;
       }
 
       pass++;
