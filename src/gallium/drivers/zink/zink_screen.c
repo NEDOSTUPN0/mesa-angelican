@@ -793,6 +793,11 @@ zink_init_screen_caps(struct zink_screen *screen)
 #else
    caps->fbfetch = screen->info.have_KHR_dynamic_rendering_local_read;
 #endif
+   /* the advanced equations would need their own dynamic state */
+   if (screen->info.have_EXT_blend_operation_advanced &&
+       screen->info.blend_props.advancedBlendAllOperations &&
+       !screen->info.dynamic_state3_feats.extendedDynamicState3ColorBlendEquation)
+      caps->blend_equation_advanced = PIPE_ADVANCED_BLEND_KHR_MODES_MASK;
    caps->fbfetch_coherent = caps->fbfetch && screen->info.have_EXT_rasterization_order_attachment_access;
 
    caps->memobj =
