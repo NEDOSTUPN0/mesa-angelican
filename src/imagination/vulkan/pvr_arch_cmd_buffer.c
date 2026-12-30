@@ -1309,6 +1309,8 @@ pvr_ds_attachment_requires_zls(const struct pvr_ds_attachment *attachment)
    return zls_used;
 }
 
+#define PVR_ZLS_BASE_ALIGNMENT 16U
+
 /**
  * \brief If depth and/or stencil attachment dimensions are not tile-aligned,
  * then we may need to insert some additional transfer subcommands.
@@ -1326,17 +1328,20 @@ static bool pvr_sub_cmd_gfx_requires_ds_subtile_alignment(
 {
    const struct pvr_image *const ds_image =
       pvr_image_view_get_image(job->ds.iview);
-   const struct pvr_image_plane *const ds_plane =
-      pvr_single_plane_const(ds_image);
    uint32_t zls_tile_size_x;
    uint32_t zls_tile_size_y;
 
    rogue_get_zls_tile_size_xy(dev_info, &zls_tile_size_x, &zls_tile_size_y);
 
-   if (ds_plane->physical_extent.width >= zls_tile_size_x &&
-       ds_plane->physical_extent.height >= zls_tile_size_y) {
+   /* The size and address of the mip level, not of the image. */
+   if (job->ds.physical_extent.width >= zls_tile_size_x &&
+       job->ds.physical_extent.height >= zls_tile_size_y) {
       return false;
    }
+
+   /* See pvr_image_plane_setup_mip_levels(). */
+   if (pvr_image_has_zls_tile_padding(ds_image))
+      return false;
 
    /* If we have the zls_subtile feature, we can skip the alignment iff:
     *  - The attachment is not multisampled, and
@@ -1344,7 +1349,9 @@ static bool pvr_sub_cmd_gfx_requires_ds_subtile_alignment(
     */
    if (PVR_HAS_FEATURE(dev_info, zls_subtile) &&
        ds_image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
-       job->has_stencil_attachment == job->has_depth_attachment) {
+       job->has_stencil_attachment == job->has_depth_attachment &&
+       /* The tail of a non-square mip chain isn't aligned for the ZLS unit. */
+       !(job->ds.addr.addr & (PVR_ZLS_BASE_ALIGNMENT - 1U))) {
       return false;
    }
 
@@ -1365,16 +1372,15 @@ pvr_sub_cmd_gfx_align_ds_subtiles(struct pvr_cmd_buffer *const cmd_buffer,
       container_of(gfx_sub_cmd, struct pvr_sub_cmd, gfx);
    struct pvr_ds_attachment *const ds = &gfx_sub_cmd->job.ds;
    const struct pvr_image *const ds_image = pvr_image_view_get_image(ds->iview);
-   const struct pvr_image_plane *const ds_plane =
-      pvr_single_plane_const(ds_image);
    const VkFormat copy_format = pvr_get_raw_copy_format(ds_image->vk.format);
 
    struct pvr_suballoc_bo *buffer;
    uint32_t buffer_layer_size;
-   VkBufferImageCopy2 region;
+   VkImageSubresourceLayers subresource;
    VkExtent2D zls_tile_size;
    VkExtent2D rounded_size;
    uint32_t buffer_size;
+   VkExtent3D extent;
    VkExtent2D scale;
    VkResult result;
 
@@ -1396,9 +1402,8 @@ pvr_sub_cmd_gfx_align_ds_subtiles(struct pvr_cmd_buffer *const cmd_buffer,
                                        &scale.height);
 
    rounded_size = (VkExtent2D){
-      .width = ALIGN_POT(ds_plane->physical_extent.width, zls_tile_size.width),
-      .height =
-         ALIGN_POT(ds_plane->physical_extent.height, zls_tile_size.height),
+      .width = ALIGN_POT(ds->physical_extent.width, zls_tile_size.width),
+      .height = ALIGN_POT(ds->physical_extent.height, zls_tile_size.height),
    };
 
    buffer_layer_size = vk_format_get_blocksize(ds_image->vk.format) *
@@ -1418,24 +1423,17 @@ pvr_sub_cmd_gfx_align_ds_subtiles(struct pvr_cmd_buffer *const cmd_buffer,
    if (result != VK_SUCCESS)
       return result;
 
-   region = (VkBufferImageCopy2){
-      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-      .pNext = NULL,
-      .bufferOffset = 0,
-      .bufferRowLength = rounded_size.width,
-      .bufferImageHeight = 0,
-      .imageSubresource = {
-         .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
-         .mipLevel = ds->iview->vk.base_mip_level,
-         .baseArrayLayer = ds->iview->vk.base_array_layer,
-         .layerCount = ds->iview->vk.layer_count,
-      },
-      .imageOffset = { 0 },
-      .imageExtent = {
-         .width = ds->iview->vk.extent.width,
-         .height = ds->iview->vk.extent.height,
-         .depth = 1,
-      },
+   /* The buffer is twiddled like the image. */
+   subresource = (VkImageSubresourceLayers){
+      .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+      .mipLevel = ds->iview->vk.base_mip_level,
+      .baseArrayLayer = ds->iview->vk.base_array_layer,
+      .layerCount = ds->iview->vk.layer_count,
+   };
+   extent = (VkExtent3D){
+      .width = ds->iview->vk.extent.width,
+      .height = ds->iview->vk.extent.height,
+      .depth = 1,
    };
 
    if (ds->load.d || ds->load.s) {
@@ -1450,12 +1448,15 @@ pvr_sub_cmd_gfx_align_ds_subtiles(struct pvr_cmd_buffer *const cmd_buffer,
 
       new_sub_cmd = cmd_buffer->state.current_sub_cmd;
 
-      result = pvr_copy_image_to_buffer_region_format(cmd_buffer,
-                                                      ds_image,
-                                                      buffer->dev_addr,
-                                                      &region,
-                                                      copy_format,
-                                                      copy_format);
+      result = pvr_copy_image_twiddled_buffer(cmd_buffer,
+                                              ds_image,
+                                              &subresource,
+                                              &extent,
+                                              buffer->dev_addr,
+                                              rounded_size,
+                                              buffer_layer_size,
+                                              copy_format,
+                                              false);
       if (result != VK_SUCCESS)
          return result;
 
@@ -1484,13 +1485,15 @@ pvr_sub_cmd_gfx_align_ds_subtiles(struct pvr_cmd_buffer *const cmd_buffer,
       if (result != VK_SUCCESS)
          return result;
 
-      result = pvr_copy_buffer_to_image_region_format(cmd_buffer,
-                                                      buffer->dev_addr,
-                                                      ds_image,
-                                                      &region,
-                                                      copy_format,
-                                                      copy_format,
-                                                      0);
+      result = pvr_copy_image_twiddled_buffer(cmd_buffer,
+                                              ds_image,
+                                              &subresource,
+                                              &extent,
+                                              buffer->dev_addr,
+                                              rounded_size,
+                                              buffer_layer_size,
+                                              copy_format,
+                                              true);
       if (result != VK_SUCCESS)
          return result;
 
@@ -1509,6 +1512,7 @@ pvr_sub_cmd_gfx_align_ds_subtiles(struct pvr_cmd_buffer *const cmd_buffer,
    ds->has_alignment_transfers = true;
    ds->addr = buffer->dev_addr;
    ds->base_array_layer = 0;
+   ds->layer_size = buffer_layer_size;
    ds->physical_extent = rounded_size;
 
    gfx_sub_cmd->wait_on_previous_transfer = true;
@@ -1964,7 +1968,9 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          bool d_load = false, s_load = false;
 
          job->ds.iview = ds_iview;
-         job->ds.addr = ds_image->dev_addr;
+         job->ds.addr = PVR_DEV_ADDR_OFFSET(
+            ds_image->dev_addr,
+            ds_plane->mip_levels[ds_iview->vk.base_mip_level].offset);
 
          job->ds.stride =
             pvr_stride_from_pitch(level_pitch, ds_iview->vk.format);
@@ -4557,9 +4563,9 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
 
       state->render_pass_info.attachments[cur_attach_idx] = iview;
       state->render_pass_info.rstate->height =
-         MIN2(state->render_pass_info.rstate->height, image->vk.extent.height);
+         MIN2(state->render_pass_info.rstate->height, iview->vk.extent.height);
       state->render_pass_info.rstate->width =
-         MIN2(state->render_pass_info.rstate->width, image->vk.extent.width);
+         MIN2(state->render_pass_info.rstate->width, iview->vk.extent.width);
 
       mrt_attachment_map[i] = mrt_count;
       attachment_formats[mrt_count++] = iview->vk.view_format;
@@ -5030,9 +5036,9 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
 
       state->render_pass_info.attachments[attach_idx] = iview;
       state->render_pass_info.rstate->height =
-         MIN2(state->render_pass_info.rstate->height, image->vk.extent.height);
+         MIN2(state->render_pass_info.rstate->height, iview->vk.extent.height);
       state->render_pass_info.rstate->width =
-         MIN2(state->render_pass_info.rstate->width, image->vk.extent.width);
+         MIN2(state->render_pass_info.rstate->width, iview->vk.extent.width);
 
       dr_info->hw_render.ds_attach_idx = attach_idx;
       dr_info->hw_render.depth_init = ds_attach->load_op;

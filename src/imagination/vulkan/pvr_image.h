@@ -20,6 +20,8 @@
 
 #include "pvr_common.h"
 #include "pvr_types.h"
+#include "util/u_math.h"
+#include "vk_format.h"
 
 #define PVR_MAX_PLANE_COUNT 3
 
@@ -67,6 +69,23 @@ struct pvr_image {
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
 };
+
+/* Tiles the depth/stencil unit stores are at most this large in each direction. */
+#define PVR_ZLS_TILE_SIZE_MAX 32U
+
+/* Whether the memory of a depth/stencil image smaller than a tile is extended to
+ * a whole tile. Mip levels and layers follow each other without room for that.
+ */
+static inline bool
+pvr_image_has_zls_tile_padding(const struct pvr_image *image)
+{
+   return image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
+          vk_format_is_depth_or_stencil(image->vk.format) &&
+          image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
+          image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+          util_next_power_of_two(image->vk.extent.width) ==
+             util_next_power_of_two(image->vk.extent.height);
+}
 
 /* Gets the first plane and asserts we only have one plane. For use in areas
  * where we never want to deal with multiplanar images.

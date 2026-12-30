@@ -70,6 +70,17 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *cmd_buffer,
                                        VkFormat src_format,
                                        VkFormat dst_format);
 
+VkResult
+pvr_copy_image_twiddled_buffer(struct pvr_cmd_buffer *cmd_buffer,
+                               const struct pvr_image *image,
+                               const VkImageSubresourceLayers *subresource,
+                               const VkExtent3D *extent,
+                               pvr_dev_addr_t buffer_dev_addr,
+                               VkExtent2D buffer_extent,
+                               uint32_t buffer_layer_size,
+                               VkFormat format,
+                               bool to_image);
+
 /* TODO: Rename this? */
 void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
                                        const VkClearAttachment *attachment,

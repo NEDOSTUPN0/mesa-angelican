@@ -1231,6 +1231,75 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
    return VK_SUCCESS;
 }
 
+/* Copies a mip level to or from a buffer holding a larger level of the same
+ * twiddled layout. Both sides have the sample count of the image.
+ */
+VkResult
+pvr_copy_image_twiddled_buffer(struct pvr_cmd_buffer *const cmd_buffer,
+                               const struct pvr_image *const image,
+                               const VkImageSubresourceLayers *const subresource,
+                               const VkExtent3D *const extent,
+                               const pvr_dev_addr_t buffer_dev_addr,
+                               const VkExtent2D buffer_extent,
+                               const uint32_t buffer_layer_size,
+                               const VkFormat format,
+                               const bool to_image)
+{
+   const uint32_t layer_count =
+      vk_image_subresource_layer_count(&image->vk, subresource);
+   const VkOffset3D offset = { 0 };
+
+   assert(image->memlayout == PVR_MEMLAYOUT_TWIDDLED);
+
+   for (uint32_t i = 0; i < layer_count; i++) {
+      struct pvr_transfer_cmd_surface image_surface = { 0 };
+      struct pvr_transfer_cmd_surface buffer_surface;
+      struct pvr_transfer_cmd *transfer_cmd;
+      VkRect2D rect = { 0 };
+      VkResult result;
+
+      pvr_setup_transfer_surface(cmd_buffer->device,
+                                 &image_surface,
+                                 &rect,
+                                 image,
+                                 subresource->baseArrayLayer + i,
+                                 subresource->mipLevel,
+                                 &offset,
+                                 extent,
+                                 0.0f,
+                                 format,
+                                 subresource->aspectMask);
+
+      buffer_surface = image_surface;
+      buffer_surface.dev_addr =
+         PVR_DEV_ADDR_OFFSET(buffer_dev_addr, i * buffer_layer_size);
+      buffer_surface.width = buffer_extent.width;
+      buffer_surface.height = buffer_extent.height;
+      buffer_surface.stride = buffer_extent.width;
+
+      transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+      if (!transfer_cmd)
+         return vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      transfer_cmd->sources[0].mappings[0].src_rect = rect;
+      transfer_cmd->sources[0].mappings[0].dst_rect = rect;
+      transfer_cmd->sources[0].mapping_count = 1;
+      transfer_cmd->sources[0].surface = to_image ? buffer_surface
+                                                  : image_surface;
+      transfer_cmd->source_count = 1;
+      transfer_cmd->dst = to_image ? image_surface : buffer_surface;
+      transfer_cmd->scissor = rect;
+
+      result = pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
+      if (result != VK_SUCCESS) {
+         vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+         return result;
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
                                 const struct pvr_image *const image,

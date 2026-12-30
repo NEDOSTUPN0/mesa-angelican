@@ -200,6 +200,15 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
       plane->layer_size = align64(plane->layer_size, image->alignment);
 
    plane->size = plane->layer_size * image->vk.array_layers;
+
+   /* The first texels of a twiddled tile are a square image of any smaller size,
+    * so with enough memory behind it the ZLS unit can store straight to it.
+    */
+   if (pvr_image_has_zls_tile_padding(image)) {
+      plane->size = MAX2(plane->size,
+                         (uint64_t)cpp * PVR_ZLS_TILE_SIZE_MAX *
+                            PVR_ZLS_TILE_SIZE_MAX);
+   }
 }
 
 static void pvr_image_setup_mip_levels(struct pvr_image *image)
