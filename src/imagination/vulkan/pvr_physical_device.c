@@ -268,7 +268,7 @@ static void pvr_physical_device_get_supported_features(
       .geometryShader = false,
       .tessellationShader = false,
       .sampleRateShading = true,
-      .dualSrcBlend = false,
+      .dualSrcBlend = true,
       .logicOp = true,
       .multiDrawIndirect = true,
       .drawIndirectFirstInstance = true,
@@ -748,7 +748,7 @@ static bool pvr_physical_device_get_properties(
       /* Fragment Shader Limits */
       .maxFragmentInputComponents = 64U,
       .maxFragmentOutputAttachments = PVR_MAX_COLOR_ATTACHMENTS,
-      .maxFragmentDualSrcAttachments = 0U, /* Requires dualSrcBlend */
+      .maxFragmentDualSrcAttachments = 1U,
       .maxFragmentCombinedOutputResources = PVR_MAX_COLOR_ATTACHMENTS + 32U,
 
       /* Compute Shader Limits */
